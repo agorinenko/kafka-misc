@@ -1,7 +1,9 @@
-"""Конфигурация подключения и продюсера Kafka без привязки к веб-фреймворкам.
+"""Конфигурация подключения и продюсера Kafka и сборка настроек librdkafka.
 
-Настройки передаются объектом настроек сервиса (Django settings, pydantic settings
-или обычный mapping): пакет не импортирует Django и не знает, откуда они взялись.
+Модуль не зависит от веб-фреймворков: настройки передаются объектом настроек
+сервиса (Django settings, pydantic settings или mapping) либо создаются напрямую.
+Сборка конфигурации общая для продюсера и консьюмера: security-блок описывается
+один раз.
 """
 import dataclasses
 import os
@@ -11,6 +13,8 @@ from typing import Any
 from kafka_misc.errors import KafkaConfigError
 
 SECURITY_PROTOCOLS = ('PLAINTEXT', 'SSL', 'SASL_PLAINTEXT', 'SASL_SSL')
+SSL_PROTOCOLS = ('SSL', 'SASL_SSL')
+SASL_PROTOCOLS = ('SASL_PLAINTEXT', 'SASL_SSL')
 
 # Исторические имена env-переменных сервисов: проверяются после канонических
 # KAFKA_* и перед «голыми» именами полей.
@@ -186,10 +190,10 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
                 f'Допустимые значения: {", ".join(SECURITY_PROTOCOLS)}.'
             )
 
-        if self.security_protocol in ('SSL', 'SASL_SSL'):
+        if self.security_protocol in SSL_PROTOCOLS:
             self._validate_ssl_files()
 
-        if self.security_protocol in ('SASL_PLAINTEXT', 'SASL_SSL') and not self.sasl_mechanism:
+        if self.security_protocol in SASL_PROTOCOLS and not self.sasl_mechanism:
             raise KafkaConfigError('Для SASL не задан SASL_MECHANISM.')
 
         if not self.enable_idempotence:
@@ -219,3 +223,95 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
                 raise KafkaConfigError(f'Для SSL не задан {title}.')
             if not os.path.exists(path):
                 raise KafkaConfigError(f'Не найден {title} "{path}".')
+
+
+def build_security_conf(config: KafkaConfig) -> dict:
+    """ Возвращает SSL/SASL-ключи согласно протоколу безопасности """
+    conf = {}
+
+    if config.security_protocol in SSL_PROTOCOLS:
+        conf.update(_build_ssl_conf(config))
+
+    if config.security_protocol in SASL_PROTOCOLS:
+        conf.update(_build_sasl_conf(config))
+
+    return conf
+
+
+def build_base_conf(config: KafkaConfig) -> dict:
+    """ Базовая конфигурация подключения, общая для продюсера и консьюмера """
+    conf = {
+        'bootstrap.servers': config.bootstrap_servers,
+        'security.protocol': config.security_protocol,
+    }
+    if config.client_id:
+        conf['client.id'] = config.client_id
+
+    conf.update(build_security_conf(config))
+
+    return conf
+
+
+def build_producer_conf(config: KafkaConfig) -> dict:
+    """ Полная конфигурация продюсера: подключение, security и настройки доставки """
+    conf = build_base_conf(config)
+    conf.update({
+        'request.timeout.ms': config.request_timeout_ms,
+        'delivery.timeout.ms': config.delivery_timeout_ms,
+        'enable.idempotence': config.enable_idempotence,
+        'retries': config.retries,
+        'acks': config.acks,
+        'max.in.flight.requests.per.connection': config.max_in_flight_requests_per_connection,
+        'retry.backoff.ms': config.retry_backoff_ms,
+        'compression.type': config.compression_type,
+        'batch.size': config.batch_size,
+        'linger.ms': config.linger_ms,
+        # в librdkafka размер буфера задан в килобайтах
+        'queue.buffering.max.kbytes': config.buffer_memory_bytes // 1024,
+    })
+
+    return conf
+
+
+def _build_ssl_conf(config: KafkaConfig) -> dict:
+    """ Настройки SSL/TLS: сертификаты и параметры проверки """
+    conf = {
+        'enable.ssl.certificate.verification': config.certificate_verification,
+    }
+
+    files = (
+        ('ssl.ca.location', config.ssl_ca_location),
+        ('ssl.certificate.location', config.ssl_certificate_location),
+        ('ssl.key.location', config.ssl_key_location),
+    )
+    for key, value in files:
+        if value:
+            conf[key] = value
+
+    optional = (
+        ('ssl.key.password', config.ssl_key_password),
+        ('ssl.endpoint.identification.algorithm', config.ssl_endpoint_identification_algorithm),
+        ('ssl.enabled.protocols', config.ssl_enabled_protocols),
+        ('ssl.cipher.suites', config.ssl_cipher_suites),
+    )
+    for key, value in optional:
+        if value:
+            conf[key] = value
+
+    return conf
+
+
+def _build_sasl_conf(config: KafkaConfig) -> dict:
+    """ Настройки SASL: mechanism и учетные данные """
+    conf = {}
+
+    optional = (
+        ('sasl.mechanism', config.sasl_mechanism),
+        ('sasl.username', config.sasl_username),
+        ('sasl.password', config.sasl_password),
+    )
+    for key, value in optional:
+        if value:
+            conf[key] = value
+
+    return conf

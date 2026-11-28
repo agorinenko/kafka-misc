@@ -80,7 +80,7 @@ def test_from_mapping__bare_names():
     ({'SASL_MECHANISM': 'SCRAM-SHA-512'}, 'sasl_mechanism', 'SCRAM-SHA-512'),
     ({'SASL_PLAIN_USERNAME': 'user'}, 'sasl_username', 'user'),
     ({'SASL_PLAIN_PASSWORD': 'secret'}, 'sasl_password', 'secret'),
-    ({'SERVER_ID': 'orders-1'}, 'client_id', 'orders-1'),
+    ({'SERVER_ID': 'service-1'}, 'client_id', 'service-1'),
     ({'KAFKA_PRODUCER_MAX_WORKERS': '8'}, 'max_workers', 8),
     ({'KAFKA_PRODUCER_BATCH_SIZE': '500'}, 'aio_batch_size', 500),
     ({'KAFKA_PRODUCER_BUFFER_TIMEOUT': '0.5'}, 'aio_buffer_timeout', 0.5),
@@ -117,7 +117,7 @@ def test_from_object__django_settings():
     settings = SimpleNamespace(
         KAFKA_BOOTSTRAP_SERVERS='kafka:9092',
         KAFKA_SECURITY_PROTOCOL='SASL_SSL',
-        SERVER_ID='sensors-1',
+        SERVER_ID='service-1',
         KAFKA_PRODUCER_BATCH_SIZE=500,
     )
 
@@ -125,7 +125,7 @@ def test_from_object__django_settings():
 
     assert config.bootstrap_servers == 'kafka:9092'
     assert config.security_protocol == 'SASL_SSL'
-    assert config.client_id == 'sensors-1'
+    assert config.client_id == 'service-1'
     assert config.aio_batch_size == 500
 
 
