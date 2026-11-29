@@ -53,6 +53,10 @@ def test_from_mapping__coercion():
         'KAFKA_LINGER_MS': '0',
         'KAFKA_SHUTDOWN_TIMEOUT': '2.5',
         'KAFKA_AIO_BUFFER_TIMEOUT': '0.25',
+        'KAFKA_POLL_TIMEOUT': '0.5',
+        'KAFKA_MAX_RETRIES': '5',
+        'KAFKA_RETRY_DELAY': '2.5',
+        'KAFKA_SESSION_TIMEOUT_MS': '60000',
     })
 
     assert config.bootstrap_servers == 'kafka:9092'
@@ -61,6 +65,10 @@ def test_from_mapping__coercion():
     assert config.linger_ms == 0
     assert config.shutdown_timeout == 2.5
     assert config.aio_buffer_timeout == 0.25
+    assert config.poll_timeout == 0.5
+    assert config.max_retries == 5
+    assert config.retry_delay == 2.5
+    assert config.session_timeout_ms == 60000
 
 
 def test_from_mapping__bare_names():
@@ -81,6 +89,7 @@ def test_from_mapping__bare_names():
     ({'SASL_PLAIN_USERNAME': 'user'}, 'sasl_username', 'user'),
     ({'SASL_PLAIN_PASSWORD': 'secret'}, 'sasl_password', 'secret'),
     ({'SERVER_ID': 'service-1'}, 'client_id', 'service-1'),
+    ({'SERVERS_GROUP_ID': 'logs-group'}, 'group_id', 'logs-group'),
     ({'KAFKA_PRODUCER_MAX_WORKERS': '8'}, 'max_workers', 8),
     ({'KAFKA_PRODUCER_BATCH_SIZE': '500'}, 'aio_batch_size', 500),
     ({'KAFKA_PRODUCER_BUFFER_TIMEOUT': '0.5'}, 'aio_buffer_timeout', 0.5),
@@ -251,3 +260,101 @@ def test_validate__idempotence_disabled():
         max_in_flight_requests_per_connection=10,
     )
     config.validate()
+
+
+def test_defaults__consumer():
+    """ Консьюмер по умолчанию: earliest, ручной коммит, ретраи, DLQ выключен """
+    config = KafkaConfig()
+
+    assert config.group_id == ''
+    assert config.auto_offset_reset == 'earliest'
+    assert config.poll_timeout == 1.0
+    assert config.max_retries == 3
+    assert config.retry_delay == 1.0
+    assert config.dead_letter_topic is None
+    assert config.heartbeat_interval_ms == 3000
+    assert config.session_timeout_ms == 45000
+    assert config.max_poll_interval_ms == 300000
+
+
+def test_post_init__consumer_normalized():
+    """ Строки консьюмера нормализуются: group_id и DLQ в strip, offset reset в нижний регистр """
+    config = KafkaConfig(
+        group_id=' logs-group ',
+        auto_offset_reset='Earliest',
+        dead_letter_topic=' logs-dlq ',
+    )
+
+    assert config.group_id == 'logs-group'
+    assert config.auto_offset_reset == 'earliest'
+    assert config.dead_letter_topic == 'logs-dlq'
+
+
+def test_validate_consumer__plaintext():
+    """ PLAINTEXT-конфигурация консьюмера с group_id валидна """
+    KafkaConfig(bootstrap_servers='localhost:9092', group_id='logs-group').validate_consumer()
+
+
+def test_validate_consumer__empty_bootstrap():
+    """ Без bootstrap_servers конфигурация консьюмера невалидна """
+    with pytest.raises(KafkaConfigError):
+        KafkaConfig(group_id='logs-group').validate_consumer()
+
+
+def test_validate_consumer__requires_group_id():
+    """ Без group_id конфигурация консьюмера невалидна """
+    with pytest.raises(KafkaConfigError):
+        KafkaConfig(bootstrap_servers='localhost:9092').validate_consumer()
+
+
+def test_validate_consumer__invalid_protocol():
+    """ Консьюмер отклоняет неизвестный протокол безопасности """
+    config = KafkaConfig(
+        bootstrap_servers='localhost:9092',
+        group_id='logs-group',
+        security_protocol='PLAINTEXT2',
+    )
+
+    with pytest.raises(KafkaConfigError):
+        config.validate_consumer()
+
+
+def test_validate_consumer__ssl_file_missing(tmp_path):
+    """ Консьюмер проверяет наличие SSL-файлов как продюсер """
+    config = KafkaConfig(
+        bootstrap_servers='localhost:9092',
+        group_id='logs-group',
+        security_protocol='SSL',
+        ssl_ca_location=str(tmp_path / 'missing-ca.pem'),
+        ssl_certificate_location=str(tmp_path / 'client.crt'),
+        ssl_key_location=str(tmp_path / 'client.key'),
+    )
+
+    with pytest.raises(KafkaConfigError):
+        config.validate_consumer()
+
+
+def test_validate_consumer__sasl_requires_mechanism():
+    """ Для SASL консьюмер требует mechanism как продюсер """
+    config = KafkaConfig(
+        bootstrap_servers='localhost:9092',
+        group_id='logs-group',
+        security_protocol='SASL_PLAINTEXT',
+        sasl_mechanism=None,
+    )
+
+    with pytest.raises(KafkaConfigError):
+        config.validate_consumer()
+
+
+def test_validate_consumer__producer_checks_not_applied():
+    """ Идемпотентность продюсера не применяется к консьюмеру: acks='1' допустим """
+    config = KafkaConfig(
+        bootstrap_servers='localhost:9092',
+        group_id='logs-group',
+        enable_idempotence=True,
+        acks='1',
+        max_in_flight_requests_per_connection=10,
+    )
+
+    config.validate_consumer()

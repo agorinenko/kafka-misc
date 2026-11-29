@@ -69,9 +69,12 @@ class SyncProducer:
             self._producer = Producer(build_producer_conf(self.config))
             self.logger.debug('Синхронный продюсер Kafka инициализирован.')
 
-    def send(self, topic: str, data: dict, *, key: str | None = None,
+    def send(self, topic: str, data: dict | list | str | bytes | None, *, key: str | None = None,
              headers: dict | None = None, callback: Callable | None = None) -> None:
-        """ Отправка сообщения без ожидания подтверждения """
+        """ Отправка сообщения без ожидания подтверждения
+
+        dict/list сериализуются в JSON; bytes/str/None передаются как есть.
+        """
         if not topic:
             raise ValueError('Не задан topic для отправки сообщения.')
         if self._closed:
@@ -94,7 +97,8 @@ class SyncProducer:
         with self._stats_lock:
             self._stats['sent'] += 1
 
-    def send_and_wait(self, topic: str, data: dict, *, key: str | None = None,
+    def send_and_wait(self, topic: str, data: dict | list | str | bytes | None, *,
+                      key: str | None = None,
                       headers: dict | None = None, timeout: float | None = None):
         """ Отправка сообщения с ожиданием подтверждения доставки
 
@@ -224,7 +228,8 @@ class AsyncProducer:
             )
             self.logger.debug('Асинхронный продюсер Kafka инициализирован.')
 
-    async def send(self, topic: str, data: dict, *, key: str | None = None,
+    async def send(self, topic: str, data: dict | list | str | bytes | None, *,
+                   key: str | None = None,
                    headers: dict | None = None) -> asyncio.Future:
         """ Отправка сообщения без ожидания подтверждения
 
@@ -251,7 +256,8 @@ class AsyncProducer:
 
         return future
 
-    async def send_and_wait(self, topic: str, data: dict, *, key: str | None = None,
+    async def send_and_wait(self, topic: str, data: dict | list | str | bytes | None, *,
+                            key: str | None = None,
                             timeout: float | None = None):
         """ Отправка сообщения с ожиданием подтверждения доставки
 
@@ -369,8 +375,8 @@ def shutdown_default_sync_producer() -> None:
         producer.close()
 
 
-def send_message(topic: str, data: dict, *, key: str | None = None,
-                 headers: dict | None = None) -> bool:
+def send_message(topic: str, data: dict | list | str | bytes | None, *,
+                 key: str | None = None, headers: dict | None = None) -> bool:
     """ Отправка без ожидания через синхронный продюсер по умолчанию
 
     Возвращает False, если продюсер не инициализирован (Kafka выключена).
@@ -383,8 +389,9 @@ def send_message(topic: str, data: dict, *, key: str | None = None,
     return True
 
 
-def send_message_with_ask(topic: str, data: dict, *, key: str | None = None,
-                          headers: dict | None = None, timeout: float | None = None) -> bool:
+def send_message_with_ask(topic: str, data: dict | list | str | bytes | None, *,
+                          key: str | None = None, headers: dict | None = None,
+                          timeout: float | None = None) -> bool:
     """ Отправка с ожиданием подтверждения через синхронный продюсер по умолчанию
 
     Возвращает False, если продюсер не инициализирован (Kafka выключена).

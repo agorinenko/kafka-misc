@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.2.0] — 2026-11-29
+
+### Added
+
+- `SyncConsumer` и `AsyncConsumer` (`consumer.py`): подписка на топики с
+  `on_assign`/`on_revoke`, блокирующий/корутовый `run(handler)` с ручным
+  коммитом offset после успешной обработки (at-least-once), ретраи
+  `max_retries` с паузой `retry_delay`, dead-letter topic с исходными
+  `value`/`key` и заголовками `orig_topic`/`orig_partition`/`orig_offset`/`error`,
+  `stop()`/идемпотентный `close()`, `commit()`, `health()` со счетчиками
+  consumed/processed/failed/retried/dead_lettered/committed/last_error.
+- Конфигурация консьюмера в `KafkaConfig`: `group_id` (алиас
+  `SERVERS_GROUP_ID`), `auto_offset_reset`, `poll_timeout` и `retry_delay`
+  (секунды), `max_retries`, `dead_letter_topic`, `heartbeat_interval_ms`,
+  `session_timeout_ms`, `max_poll_interval_ms`; `build_consumer_conf`
+  (`enable.auto.commit=False`); `validate_consumer()` — общие проверки
+  подключения плюс `group_id` без продюсерских проверок идемпотентности.
+- `error_cb` у обоих консьюмеров: ошибки librdkafka логируются, фатальные
+  (`_AUTHENTICATION`, `_ALL_BROKERS_DOWN`) завершают `run()` исключением
+  `KafkaConsumeError`; транзиентная `UNKNOWN_TOPIC_OR_PART` (топик ещё не
+  создан) пропускается; без DLQ исчерпанные ретраи дают `KafkaProcessError`
+  без коммита offset.
+- `AsyncConsumer` на `confluent_kafka.aio.AIOConsumer`: async `subscribe`/`run`/
+  `commit`/`close`, sync- и async-handler, синхронные колбэки обертываются;
+  DLQ-продюсер `SyncProducer` (AIOProducer не поддерживает headers) вызывается
+  в рабочем потоке.
+- Ошибки `KafkaConsumeError`, `KafkaProcessError`.
+- `serde.encode_json` (и сигнатуры продюсеров): `bytes`/`bytearray`/`str`/`None`
+  передаются как есть — DLQ сохраняет исходный payload, `None` — tombstone.
+- Публичный API и документация обновлены под 0.2 (README, консьюмер-секции).
+
+### Changed
+
+- Общие проверки подключения в `KafkaConfig.validate()` вынесены в
+  `_validate_connection()` и переиспользуются `validate_consumer()`;
+  поведение `validate()` не изменилось.
+
 ## [0.1.0] — 2026-11-28
 
 ### Added
