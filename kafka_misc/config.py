@@ -1,4 +1,4 @@
-"""Конфигурация подключения и продюсера Kafka и сборка настроек librdkafka.
+"""Конфигурация подключения, продюсера и консьюмера Kafka и сборка librdkafka-настроек.
 
 Модуль не зависит от веб-фреймворков: настройки передаются объектом настроек
 сервиса (Django settings, pydantic settings или mapping) либо создаются напрямую.
@@ -27,6 +27,7 @@ DEFAULT_ALIASES: dict[str, tuple[str, ...]] = {
     'sasl_username': ('SASL_PLAIN_USERNAME',),
     'sasl_password': ('SASL_PLAIN_PASSWORD',),
     'client_id': ('SERVER_ID',),
+    'group_id': ('SERVERS_GROUP_ID',),
     'max_workers': ('KAFKA_PRODUCER_MAX_WORKERS',),
     'aio_batch_size': ('KAFKA_PRODUCER_BATCH_SIZE',),
     'aio_buffer_timeout': ('KAFKA_PRODUCER_BUFFER_TIMEOUT',),
@@ -88,10 +89,11 @@ def _candidate_names(field_name: str, prefix: str,
 
 @dataclasses.dataclass(frozen=True)
 class KafkaConfig:  # pylint: disable=too-many-instance-attributes
-    """ Параметры подключения и продюсера Kafka
+    """ Параметры подключения, продюсера и консьюмера Kafka
 
     Значения по умолчанию ориентированы на рабочие настройки сервисов:
-    идемпотентный продюсер с acks=all, snappy и подтверждением доставки.
+    идемпотентный продюсер с acks=all, snappy и подтверждением доставки;
+    консьюмер с ручным коммитом, ретраями обработки и DLQ.
     Без bootstrap_servers интеграция считается выключенной (is_enabled=False).
     """
     # Подключение
@@ -123,6 +125,17 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
     linger_ms: int = 5
     buffer_memory_bytes: int = 33554432
 
+    # Консьюмер
+    group_id: str = ''
+    auto_offset_reset: str = 'earliest'
+    poll_timeout: float = 1.0
+    max_retries: int = 3
+    retry_delay: float = 1.0
+    dead_letter_topic: str | None = None
+    heartbeat_interval_ms: int = 3000
+    session_timeout_ms: int = 45000
+    max_poll_interval_ms: int = 300000
+
     # Жизненный цикл
     shutdown_timeout: float = 30.0
     max_workers: int = 4
@@ -139,6 +152,12 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
             object.__setattr__(self, 'acks', self.acks.strip().lower())
         if self.compression_type:
             object.__setattr__(self, 'compression_type', self.compression_type.strip().lower())
+        if self.group_id:
+            object.__setattr__(self, 'group_id', self.group_id.strip())
+        if self.auto_offset_reset:
+            object.__setattr__(self, 'auto_offset_reset', self.auto_offset_reset.strip().lower())
+        if self.dead_letter_topic:
+            object.__setattr__(self, 'dead_letter_topic', self.dead_letter_topic.strip())
 
     @property
     def is_enabled(self) -> bool:
@@ -178,6 +197,32 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
 
     def validate(self) -> None:
         """ Проверяет конфигурацию перед запуском продюсера """
+        self._validate_connection()
+
+        if not self.enable_idempotence:
+            return
+
+        if self.acks not in ('all', '-1'):
+            raise KafkaConfigError(
+                f'KAFKA_ACKS="{self.acks}" несовместим с KAFKA_ENABLE_IDEMPOTENCE=True; '
+                'укажите "all".'
+            )
+
+        if self.max_in_flight_requests_per_connection > 5:
+            raise KafkaConfigError(
+                'KAFKA_MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION не может быть больше 5 '
+                'при KAFKA_ENABLE_IDEMPOTENCE=True.'
+            )
+
+    def validate_consumer(self) -> None:
+        """ Проверяет конфигурацию перед запуском консьюмера """
+        self._validate_connection()
+
+        if not self.group_id:
+            raise KafkaConfigError('Не задан KAFKA_GROUP_ID.')
+
+    def _validate_connection(self) -> None:
+        """ Общие проверки подключения для продюсера и консьюмера """
         if not self.bootstrap_servers:
             raise KafkaConfigError('Не задан KAFKA_BOOTSTRAP_SERVERS.')
 
@@ -195,21 +240,6 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
 
         if self.security_protocol in SASL_PROTOCOLS and not self.sasl_mechanism:
             raise KafkaConfigError('Для SASL не задан SASL_MECHANISM.')
-
-        if not self.enable_idempotence:
-            return
-
-        if self.acks not in ('all', '-1'):
-            raise KafkaConfigError(
-                f'KAFKA_ACKS="{self.acks}" несовместим с KAFKA_ENABLE_IDEMPOTENCE=True; '
-                'укажите "all".'
-            )
-
-        if self.max_in_flight_requests_per_connection > 5:
-            raise KafkaConfigError(
-                'KAFKA_MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION не может быть больше 5 '
-                'при KAFKA_ENABLE_IDEMPOTENCE=True.'
-            )
 
     def _validate_ssl_files(self) -> None:
         """ Проверяет наличие файлов SSL: CA, клиентский сертификат и ключ """
@@ -268,6 +298,25 @@ def build_producer_conf(config: KafkaConfig) -> dict:
         'linger.ms': config.linger_ms,
         # в librdkafka размер буфера задан в килобайтах
         'queue.buffering.max.kbytes': config.buffer_memory_bytes // 1024,
+    })
+
+    return conf
+
+
+def build_consumer_conf(config: KafkaConfig) -> dict:
+    """ Полная конфигурация консьюмера: подключение, security и настройки группы
+
+    Коммит только ручной (enable.auto.commit=False): смещение подтверждается
+    после успешной обработки сообщения, ошибки группы логируются error_cb.
+    """
+    conf = build_base_conf(config)
+    conf.update({
+        'group.id': config.group_id,
+        'auto.offset.reset': config.auto_offset_reset,
+        'enable.auto.commit': False,
+        'heartbeat.interval.ms': config.heartbeat_interval_ms,
+        'session.timeout.ms': config.session_timeout_ms,
+        'max.poll.interval.ms': config.max_poll_interval_ms,
     })
 
     return conf

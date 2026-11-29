@@ -1,8 +1,9 @@
 # kafka-misc
 
 Утилитарная библиотека для работы с Apache Kafka в сервисах: единая сборка
-конфигурации подключения и продюсеры для синхронного и асинхронного кода.
-Построена на `confluent-kafka` (librdkafka), не зависит от веб-фреймворков.
+конфигурации подключения, продюсеры и консьюмеры для синхронного и
+асинхронного кода. Построена на `confluent-kafka` (librdkafka), не зависит
+от веб-фреймворков.
 
 ## Требования
 
@@ -99,6 +100,51 @@ await shutdown_default_producer()      # при остановке прилож�
 shutdown_default_sync_producer()
 ```
 
+### Синхронный консьюмер
+
+Для блокирующего кода (отдельный процесс/воркер). В `config` должны быть
+заданы `group_id` и, при необходимости, `dead_letter_topic`:
+
+```python
+from kafka_misc import SyncConsumer
+
+consumer = SyncConsumer(config)
+consumer.subscribe(['events'])
+
+def handler(message):
+    process(message.value())
+
+try:
+    consumer.run(handler)   # блокирует поток до stop() или фатальной ошибки
+finally:
+    consumer.close()
+```
+
+Остановка: `stop()` из обработчика SIGINT/SIGTERM — цикл завершится после
+текущей итерации (не дольше `poll_timeout`), затем `close()`.
+
+### Асинхронный консьюмер
+
+Для FastAPI/asyncio-кода; `handler` — sync или async:
+
+```python
+from kafka_misc import AsyncConsumer
+
+consumer = AsyncConsumer(config)
+await consumer.subscribe(['events'])
+
+async def handler(message):
+    await process(message.value())
+
+try:
+    await consumer.run(handler)
+finally:
+    await consumer.close()
+```
+
+`stop()` вызывается из event loop; из другого потока — через
+`loop.call_soon_threadsafe(consumer.stop)`.
+
 ## Конфигурация
 
 ### Подключение
@@ -136,6 +182,25 @@ shutdown_default_sync_producer()
 | `linger_ms` | `KAFKA_LINGER_MS` | `5` |
 | `buffer_memory_bytes` | `KAFKA_BUFFER_MEMORY_BYTES` | `33554432` |
 
+### Консьюмер
+
+| Поле | Env | По умолчанию |
+|---|---|---|
+| `group_id` | `KAFKA_GROUP_ID`, `SERVERS_GROUP_ID` | `''` (обязателен для консьюмера) |
+| `auto_offset_reset` | `KAFKA_AUTO_OFFSET_RESET` | `earliest` |
+| `poll_timeout` | `KAFKA_POLL_TIMEOUT` | `1.0` (секунды, не миллисекунды) |
+| `max_retries` | `KAFKA_MAX_RETRIES` | `3` |
+| `retry_delay` | `KAFKA_RETRY_DELAY` | `1.0` (секунды) |
+| `dead_letter_topic` | `KAFKA_DEAD_LETTER_TOPIC` | `None` (DLQ выключен) |
+| `heartbeat_interval_ms` | `KAFKA_HEARTBEAT_INTERVAL_MS` | `3000` |
+| `session_timeout_ms` | `KAFKA_SESSION_TIMEOUT_MS` | `45000` |
+| `max_poll_interval_ms` | `KAFKA_MAX_POLL_INTERVAL_MS` | `300000` |
+
+Чтение и обработка идут последовательно в `run()`: librdkafka следит за
+интервалом между `poll()`, поэтому суммарное время обработки одного
+сообщения (включая ретраи и паузы `retry_delay`) должно быть меньше
+`max_poll_interval_ms`, иначе консьюмер покинет группу.
+
 ### Жизненный цикл
 
 | Поле | Env | По умолчанию |
@@ -160,6 +225,10 @@ shutdown_default_sync_producer()
 - `enable_idempotence=True` совместим с `acks='all'` и
   `max_in_flight_requests_per_connection<=5`.
 
+`config.validate_consumer()` вызывается при старте консьюмера: те же
+проверки подключения плюс обязательный `group_id`; продюсерские ограничения
+идемпотентности к консьюмеру не применяются.
+
 Ошибка — `KafkaConfigError`.
 
 ## Семантика доставки
@@ -180,6 +249,29 @@ shutdown_default_sync_producer()
   вызывает приложение (lifespan, сигналы воркера) через `close()` или
   `shutdown_default_*()`.
 
+## Семантика обработки (консьюмеры)
+
+- At-least-once: `run(handler)` коммитит offset каждого сообщения вручную и
+  только после успешного `handler`. Дубли возможны при падении до коммита,
+  потерь — нет (в отличие от коммита до обработки).
+- Ошибку `handler` консьюмер повторяет до `max_retries` раз с паузой
+  `retry_delay`; остановка `stop()` во время паузы завершает цикл без коммита.
+- После исчерпания ретраев: с настроенным `dead_letter_topic` сообщение
+  отправляется в DLQ **без перекодирования** (исходные `value`/`key`) с
+  заголовками `orig_topic`/`orig_partition`/`orig_offset`/`error`; offset
+  коммитится только после подтверждения доставки в DLQ. Без DLQ или при
+  ошибке отправки — `KafkaProcessError`, offset не коммитится.
+- Для DLQ консьюмеры используют `SyncProducer`: `AIOProducer` не поддерживает
+  заголовки DLQ, поэтому у `AsyncConsumer` отправка идёт в рабочем потоке
+  (`asyncio.to_thread`).
+- Ошибки librdkafka из `error_cb` логируются; фатальные для подключения
+  (`_AUTHENTICATION`, `_ALL_BROKERS_DOWN`) прерывают `run()` исключением
+  `KafkaConsumeError` — приложение решает, перезапускаться ли. События
+  `_PARTITION_EOF` и транзиентная ошибка `UNKNOWN_TOPIC_OR_PART` (топик ещё
+  не создан, метаданные обновляются в фоне) пропускаются.
+- Консьюмеры не перехватывают сигналы: остановка — `stop()` (из
+  signal handler/lifespan) и `close()`.
+
 ## Health
 
 ```python
@@ -188,13 +280,17 @@ producer.health()
 
 Синхронный продюсер возвращает: `healthy`, `enabled`, `started`, `sent`,
 `delivered`, `failed`, `last_error`; асинхронный дополнительно — `pending`
-(размер буфера AIOProducer). Значения подходят для health-эндпоинта сервиса.
+(размер буфера AIOProducer). Консьюмеры возвращают: `healthy`, `enabled`,
+`started`, `consumed`, `processed`, `failed` (неуспешные вызовы handler),
+`retried`, `dead_lettered`, `committed`, `last_error`. Значения подходят для
+health-эндпоинта сервиса.
 
 ## Ограничения версии
 
 - `AsyncProducer` не поддерживает `headers`: `AIOProducer` в batch-режиме
-  принимает только `key`/`value`. Для заголовков используйте `SyncProducer`.
-- Консьюмер, admin-операции и тестовые фейки в версии отсутствуют.
+  принимает только `key`/`value`. Для заголовков используйте `SyncProducer`
+  (по той же причине DLQ у консьюмеров пишет синхронный продюсер).
+- Admin-операции и тестовые фейки в версии отсутствуют — в 0.3.
 
 ## Тесты
 
@@ -220,7 +316,5 @@ python -m twine upload dist/*
 
 ## Roadmap
 
-- **0.2** — консьюмер: подписка на топики, ручной коммит, ретраи обработки,
-  dead-letter topic, graceful shutdown;
 - **0.3** — admin-операции (создание отсутствующих топиков), тестовые фейки;
 - публикация на PyPI и подключение сервисов — отдельными задачами.

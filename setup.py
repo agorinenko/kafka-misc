@@ -13,7 +13,7 @@ with open('README.md', 'r', encoding='utf-8') as fh:
 
 setuptools.setup(
     name='kafka-misc',
-    version='0.1.0',
+    version='0.2.0',
     author='Anton Gorinenko',
     author_email='anton.gorinenko@gmail.com',
     description='Utility package for working with Apache Kafka',

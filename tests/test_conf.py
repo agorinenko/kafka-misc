@@ -3,6 +3,7 @@ import pytest
 from kafka_misc.config import (
     KafkaConfig,
     build_base_conf,
+    build_consumer_conf,
     build_producer_conf,
     build_security_conf,
 )
@@ -228,3 +229,70 @@ def test_build_producer_conf__ssl():
     assert conf['ssl.ca.location'] == '/etc/kafka/ca.pem'
     assert conf['ssl.certificate.location'] == '/etc/kafka/client.crt'
     assert conf['ssl.key.location'] == '/etc/kafka/client.key'
+
+
+def test_build_consumer_conf__keys():
+    """ Консьюмерская конфигурация содержит полный набор валидных ключей """
+    config = KafkaConfig(bootstrap_servers='kafka:9092', group_id='logs-group')
+
+    conf = build_consumer_conf(config)
+
+    assert set(conf) == {
+        'bootstrap.servers',
+        'security.protocol',
+        'group.id',
+        'auto.offset.reset',
+        'enable.auto.commit',
+        'heartbeat.interval.ms',
+        'session.timeout.ms',
+        'max.poll.interval.ms',
+    }
+
+
+def test_build_consumer_conf__values():
+    """ Значения настроек консьюмера переносятся из KafkaConfig """
+    config = KafkaConfig(
+        bootstrap_servers='kafka:9092',
+        group_id='logs-group',
+        auto_offset_reset='latest',
+        heartbeat_interval_ms=1000,
+        session_timeout_ms=20000,
+        max_poll_interval_ms=120000,
+    )
+
+    conf = build_consumer_conf(config)
+
+    assert conf['group.id'] == 'logs-group'
+    assert conf['auto.offset.reset'] == 'latest'
+    assert conf['enable.auto.commit'] is False
+    assert conf['heartbeat.interval.ms'] == 1000
+    assert conf['session.timeout.ms'] == 20000
+    assert conf['max.poll.interval.ms'] == 120000
+
+
+def test_build_consumer_conf__no_producer_keys():
+    """ В конфигурации консьюмера нет продюсерских настроек """
+    conf = build_consumer_conf(KafkaConfig(bootstrap_servers='kafka:9092', group_id='g'))
+
+    assert 'acks' not in conf
+    assert 'enable.idempotence' not in conf
+    assert 'retries' not in conf
+    assert 'linger.ms' not in conf
+    assert 'batch.size' not in conf
+    assert 'queue.buffering.max.kbytes' not in conf
+    assert 'max.in.flight.requests.per.connection' not in conf
+
+
+def test_build_consumer_conf__ssl():
+    """ Консьюмерская конфигурация включает SSL-ключи для SSL-протокола """
+    config = KafkaConfig(
+        bootstrap_servers='kafka:9092',
+        group_id='logs-group',
+        security_protocol='SSL',
+        **SSL_CONFIG_KWARGS,
+    )
+
+    conf = build_consumer_conf(config)
+
+    assert conf['ssl.ca.location'] == '/etc/kafka/ca.pem'
+    assert conf['group.id'] == 'logs-group'
