@@ -119,7 +119,10 @@ def test_sync__processed_and_committed(bootstrap_servers, topic, group_id):
     thread = threading.Thread(target=target)
     thread.start()
     try:
-        assert wait_until(lambda: len(handled) == 3)
+        # коммит — последнее действие обработки сообщения (consumer.py:249-250):
+        # ждем терминальный счетчик, а не append в handler, иначе проверки
+        # health ниже могут поймать промежуточное состояние
+        assert wait_until(lambda: consumer.health()['committed'] == 3)
         assert sorted(seq['seq'] for seq in handled) == [0, 1, 2]
         health = consumer.health()
         assert health['consumed'] == 3
@@ -220,8 +223,11 @@ def test_sync__dlq_round_trip(bootstrap_servers, topic, group_id):
     thread = threading.Thread(target=target)
     thread.start()
     try:
-        assert wait_until(lambda: consumer.health()['dead_lettered'] == 1)
+        # committed инкрементируется после dead_lettered (consumer.py:272-273):
+        # ждем терминальное состояние, чтобы не поймать промежуточный момент
+        assert wait_until(lambda: consumer.health()['committed'] == 1)
         health = consumer.health()
+        assert health['dead_lettered'] == 1
         assert health['processed'] == 0
         assert health['committed'] == 1
     finally:

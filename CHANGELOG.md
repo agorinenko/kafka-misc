@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.3.0] — 2026-11-29
+
+### Added
+
+- `KafkaAdmin` (`admin.py`) поверх `confluent_kafka.admin.AdminClient`:
+  ленивый старт, `list_topics()` (отсортированные имена топиков),
+  `create_topic()` (True/False — уже существовал), `create_topics()` (имена
+  фактически созданных), `ensure_topics_exist()` (создает только отсутствующие
+  по метаданным кластера), идемпотентный `close()`, `health()` со счетчиками
+  created/failed/last_error. Ожидание результата ограничено
+  `admin_operation_timeout`; `TOPIC_ALREADY_EXISTS` (в том числе гонка
+  процессов) не считается ошибкой, прочие сбои и таймаут — `KafkaAdminError`.
+  Дубликаты имен в одном вызове убираются с сохранением порядка, пустое имя —
+  `ValueError` до обращения к брокеру. Клиент синхронный: из async-кода
+  вызывается через `asyncio.to_thread`.
+- Конфигурация админ-клиента в `KafkaConfig`: `topic_num_partitions` и
+  `topic_replication_factor` (`-1` — настройки брокера по умолчанию),
+  `admin_operation_timeout` (секунды); `build_admin_conf` (подключение,
+  security, `request.timeout.ms`); `validate_admin()` — общие проверки
+  подключения плюс «-1 или положительное» для параметров топика.
+- Ошибка `KafkaAdminError`.
+- `kafka_misc.testing` — поставляемые тестовые фейки для сервисов (без брокера):
+  `FakeError`, `FakeMessage`, `FakeConsumer`, `FakeAIOConsumer`,
+  `FakeAIOProducer`, `FakeSyncProducer`, `FakeAdminClient` (эмулирует
+  `TOPIC_ALREADY_EXISTS` на существующие топики), `FakeRequestFuture`,
+  `FakeMetadata`/`FakeTopicMetadata`/`FakePartitionMetadata`, `RecordingLogger`.
+  Фейки вынесены из `tests/` в пакет и доступны через
+  `from kafka_misc.testing import ...`.
+- Интеграционные тесты admin-операций (`test_admin_integration.py`): создание
+  отсутствующих топиков, идемпотентность, явное число партиций против
+  авто-создания брокером.
+- Публичный API и документация обновлены под 0.3 (README: admin-секция,
+  тестовые фейки, таблица админ-настроек, `validate_admin`).
+
+### Changed
+
+- Тесты библиотеки импортируют фейки из `kafka_misc.testing` вместо локальных
+  определений и кросс-импортов между тест-модулями.
+
 ## [0.2.0] — 2026-11-29
 
 ### Added

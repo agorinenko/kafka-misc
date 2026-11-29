@@ -1,10 +1,13 @@
 """kafka_misc — утилитарная библиотека для работы с Apache Kafka.
 
-Конфигурация, продюсеры и консьюмеры (синхронные и асинхронные) поверх
-confluent-kafka без зависимостей от веб-фреймворков.
+Конфигурация, продюсеры, консьюмеры (синхронные и асинхронные) и admin-операции
+поверх confluent-kafka без зависимостей от веб-фреймворков. Тестовые фейки —
+в модуле kafka_misc.testing.
 """
+from kafka_misc.admin import KafkaAdmin
 from kafka_misc.config import (
     KafkaConfig,
+    build_admin_conf,
     build_base_conf,
     build_consumer_conf,
     build_producer_conf,
@@ -12,6 +15,7 @@ from kafka_misc.config import (
 )
 from kafka_misc.consumer import AsyncConsumer, SyncConsumer
 from kafka_misc.errors import (
+    KafkaAdminError,
     KafkaConsumeError,
     KafkaConfigError,
     KafkaDeliveryError,
@@ -35,6 +39,8 @@ from kafka_misc.producer import (
 __all__ = [
     'AsyncConsumer',
     'AsyncProducer',
+    'KafkaAdmin',
+    'KafkaAdminError',
     'KafkaConfig',
     'KafkaConfigError',
     'KafkaConsumeError',
@@ -46,6 +52,7 @@ __all__ = [
     'SyncProducer',
     'asend_message',
     'asend_message_with_ask',
+    'build_admin_conf',
     'build_base_conf',
     'build_consumer_conf',
     'build_producer_conf',

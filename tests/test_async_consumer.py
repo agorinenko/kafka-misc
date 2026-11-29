@@ -11,64 +11,14 @@ from kafka_misc.errors import (
     KafkaProcessError,
     KafkaShutdownError,
 )
-from tests.test_consumer import (
+from kafka_misc.testing import (
+    FakeAIOConsumer,
     FakeError,
     FakeMessage,
     FakeSyncProducer,
     RecordingLogger,
-    make_config,
 )
-
-
-class FakeAIOConsumer:
-    """ Заглушка confluent_kafka.aio.AIOConsumer для тестов
-
-    consume отдает сообщения из queue; на пустой очереди вызывает stop_cb —
-    run() завершается детерминированно. poll_error имитирует всплытие
-    raise из error_cb через ожидающий вызов consume(), как это делает обертка.
-    """
-
-    instances = []
-    next_queue = []
-
-    def __init__(self, conf, **kwargs):
-        self.conf = conf
-        self.kwargs = kwargs
-        self.queue = list(FakeAIOConsumer.next_queue)
-        self.subscribe_calls = []
-        self.consume_timeouts = []
-        self.commits = []
-        self.unsubscribe_calls = 0
-        self.close_calls = 0
-        self.stop_cb = None
-        self.poll_error = None
-        FakeAIOConsumer.instances.append(self)
-
-    async def subscribe(self, topics, on_assign=None, on_revoke=None):
-        self.subscribe_calls.append({
-            'topics': topics,
-            'on_assign': on_assign,
-            'on_revoke': on_revoke,
-        })
-
-    async def consume(self, num_messages=1, timeout=None):
-        self.consume_timeouts.append(timeout)
-        if self.poll_error is not None:
-            await self.conf['error_cb'](self.poll_error)
-        if self.queue:
-            return [self.queue.pop(0)]
-        if self.stop_cb is not None:
-            self.stop_cb()
-        return []
-
-    async def commit(self, message=None, asynchronous=False):
-        self.commits.append({'message': message, 'asynchronous': asynchronous})
-
-    async def unsubscribe(self):
-        self.unsubscribe_calls += 1
-
-    async def close(self):
-        self.close_calls += 1
+from tests.test_consumer import make_config
 
 
 @pytest.fixture(autouse=True)

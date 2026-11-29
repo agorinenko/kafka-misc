@@ -277,6 +277,15 @@ def test_defaults__consumer():
     assert config.max_poll_interval_ms == 300000
 
 
+def test_defaults__admin():
+    """ Админ по умолчанию: настройки брокера для топиков, ожидание 30 секунд """
+    config = KafkaConfig()
+
+    assert config.topic_num_partitions == -1
+    assert config.topic_replication_factor == -1
+    assert config.admin_operation_timeout == 30.0
+
+
 def test_post_init__consumer_normalized():
     """ Строки консьюмера нормализуются: group_id и DLQ в strip, offset reset в нижний регистр """
     config = KafkaConfig(
@@ -358,3 +367,60 @@ def test_validate_consumer__producer_checks_not_applied():
     )
 
     config.validate_consumer()
+
+
+def test_from_mapping__admin_fields():
+    """ from_mapping читает админ-настройки с приведением типов """
+    config = KafkaConfig.from_mapping({
+        'KAFKA_TOPIC_NUM_PARTITIONS': '3',
+        'KAFKA_TOPIC_REPLICATION_FACTOR': '2',
+        'KAFKA_ADMIN_OPERATION_TIMEOUT': '5.5',
+    })
+
+    assert config.topic_num_partitions == 3
+    assert config.topic_replication_factor == 2
+    assert config.admin_operation_timeout == 5.5
+
+
+def test_validate_admin__plaintext():
+    """ PLAINTEXT-конфигурация админа с дефолтами брокера валидна """
+    KafkaConfig(bootstrap_servers='localhost:9092').validate_admin()
+
+
+def test_validate_admin__empty_bootstrap():
+    """ Без bootstrap_servers конфигурация админа невалидна """
+    with pytest.raises(KafkaConfigError):
+        KafkaConfig().validate_admin()
+
+
+def test_validate_admin__invalid_protocol():
+    """ Админ отклоняет неизвестный протокол безопасности """
+    config = KafkaConfig(bootstrap_servers='localhost:9092', security_protocol='PLAINTEXT2')
+
+    with pytest.raises(KafkaConfigError):
+        config.validate_admin()
+
+
+@pytest.mark.parametrize('field, value', [
+    ('topic_num_partitions', 0),
+    ('topic_num_partitions', -2),
+    ('topic_replication_factor', 0),
+    ('topic_replication_factor', -7),
+])
+def test_validate_admin__invalid_topic_params(field, value):
+    """ Партиции и реплики допускают только -1 (настройка брокера) или положительное число """
+    config = KafkaConfig(bootstrap_servers='localhost:9092', **{field: value})
+
+    with pytest.raises(KafkaConfigError):
+        config.validate_admin()
+
+
+def test_validate_admin__positive_values():
+    """ Явные положительные партиции и реплики валидны """
+    config = KafkaConfig(
+        bootstrap_servers='localhost:9092',
+        topic_num_partitions=6,
+        topic_replication_factor=3,
+    )
+
+    config.validate_admin()
