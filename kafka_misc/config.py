@@ -1,4 +1,5 @@
-"""Конфигурация подключения, продюсера и консьюмера Kafka и сборка librdkafka-настроек.
+"""Конфигурация подключения, продюсера, консьюмера и админ-клиента Kafka
+и сборка librdkafka-настроек.
 
 Модуль не зависит от веб-фреймворков: настройки передаются объектом настроек
 сервиса (Django settings, pydantic settings или mapping) либо создаются напрямую.
@@ -89,7 +90,7 @@ def _candidate_names(field_name: str, prefix: str,
 
 @dataclasses.dataclass(frozen=True)
 class KafkaConfig:  # pylint: disable=too-many-instance-attributes
-    """ Параметры подключения, продюсера и консьюмера Kafka
+    """ Параметры подключения, продюсера, консьюмера и админ-клиента Kafka
 
     Значения по умолчанию ориентированы на рабочие настройки сервисов:
     идемпотентный продюсер с acks=all, snappy и подтверждением доставки;
@@ -135,6 +136,11 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
     heartbeat_interval_ms: int = 3000
     session_timeout_ms: int = 45000
     max_poll_interval_ms: int = 300000
+
+    # Админ-клиент
+    topic_num_partitions: int = -1
+    topic_replication_factor: int = -1
+    admin_operation_timeout: float = 30.0
 
     # Жизненный цикл
     shutdown_timeout: float = 30.0
@@ -220,6 +226,23 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
 
         if not self.group_id:
             raise KafkaConfigError('Не задан KAFKA_GROUP_ID.')
+
+    def validate_admin(self) -> None:
+        """ Проверяет конфигурацию перед запуском админ-клиента
+
+        -1 у параметров топика означает настройки брокера по умолчанию.
+        """
+        self._validate_connection()
+
+        for name, value in (
+            ('KAFKA_TOPIC_NUM_PARTITIONS', self.topic_num_partitions),
+            ('KAFKA_TOPIC_REPLICATION_FACTOR', self.topic_replication_factor),
+        ):
+            if value != -1 and value < 1:
+                raise KafkaConfigError(
+                    f'{name}="{value}" должен быть -1 (настройка брокера) '
+                    'или положительным числом.'
+                )
 
     def _validate_connection(self) -> None:
         """ Общие проверки подключения для продюсера и консьюмера """
@@ -318,6 +341,19 @@ def build_consumer_conf(config: KafkaConfig) -> dict:
         'session.timeout.ms': config.session_timeout_ms,
         'max.poll.interval.ms': config.max_poll_interval_ms,
     })
+
+    return conf
+
+
+def build_admin_conf(config: KafkaConfig) -> dict:
+    """ Конфигурация админ-клиента: подключение, security и таймаут запросов
+
+    Продюсерские и консьюмерские настройки не передаются: админ-клиент
+    отправляет запросы сам, ожидание результата ограничено
+    admin_operation_timeout на уровне клиента.
+    """
+    conf = build_base_conf(config)
+    conf['request.timeout.ms'] = config.request_timeout_ms
 
     return conf
 

@@ -2,6 +2,7 @@ import pytest
 
 from kafka_misc.config import (
     KafkaConfig,
+    build_admin_conf,
     build_base_conf,
     build_consumer_conf,
     build_producer_conf,
@@ -296,3 +297,55 @@ def test_build_consumer_conf__ssl():
 
     assert conf['ssl.ca.location'] == '/etc/kafka/ca.pem'
     assert conf['group.id'] == 'logs-group'
+
+
+def test_build_admin_conf__keys():
+    """ Админ-конфигурация содержит полный набор валидных ключей """
+    conf = build_admin_conf(KafkaConfig(bootstrap_servers='kafka:9092'))
+
+    assert set(conf) == {
+        'bootstrap.servers',
+        'security.protocol',
+        'request.timeout.ms',
+    }
+
+
+def test_build_admin_conf__values():
+    """ Значения настроек админ-клиента переносятся из KafkaConfig """
+    config = KafkaConfig(
+        bootstrap_servers='kafka:9092',
+        client_id='admin-1',
+        request_timeout_ms=15000,
+    )
+
+    conf = build_admin_conf(config)
+
+    assert conf['bootstrap.servers'] == 'kafka:9092'
+    assert conf['client.id'] == 'admin-1'
+    assert conf['request.timeout.ms'] == 15000
+
+
+def test_build_admin_conf__no_producer_consumer_keys():
+    """ В конфигурации админа нет продюсерских и консьюмерских настроек """
+    conf = build_admin_conf(KafkaConfig(bootstrap_servers='kafka:9092'))
+
+    assert 'acks' not in conf
+    assert 'enable.idempotence' not in conf
+    assert 'delivery.timeout.ms' not in conf
+    assert 'compression.type' not in conf
+    assert 'group.id' not in conf
+    assert 'auto.offset.reset' not in conf
+
+
+def test_build_admin_conf__ssl():
+    """ Админ-конфигурация включает SSL-ключи для SSL-протокола """
+    config = KafkaConfig(
+        bootstrap_servers='kafka:9092',
+        security_protocol='SSL',
+        **SSL_CONFIG_KWARGS,
+    )
+
+    conf = build_admin_conf(config)
+
+    assert conf['ssl.ca.location'] == '/etc/kafka/ca.pem'
+    assert conf['ssl.key.location'] == '/etc/kafka/client.key'

@@ -11,57 +11,7 @@ from kafka_misc.producer import (
     init_default_producer,
     shutdown_default_producer,
 )
-
-
-class FakeAIOProducer:
-    """ Заглушка confluent_kafka.aio.AIOProducer для тестов """
-
-    instances = []
-    next_message = None
-    next_error = None
-    next_resolved = True
-
-    def __init__(self, conf, **kwargs):
-        self.conf = conf
-        self.kwargs = kwargs
-        self.produce_calls = []
-        self.flush_calls = []
-        self.close_calls = 0
-        self.pending = 0
-        self.last_future = None
-        self.message = FakeAIOProducer.next_message
-        self.fail_with = FakeAIOProducer.next_error
-        self.resolved = FakeAIOProducer.next_resolved
-        FakeAIOProducer.instances.append(self)
-
-    async def produce(self, topic, value=None, key=None, **kwargs):
-        self.produce_calls.append({
-            'topic': topic,
-            'value': value,
-            'key': key,
-            'kwargs': kwargs,
-        })
-        future = asyncio.get_running_loop().create_future()
-        self.last_future = future
-
-        if not self.resolved:
-            return future
-        if self.fail_with is not None:
-            future.set_exception(self.fail_with)
-        else:
-            future.set_result(self.message)
-
-        return future
-
-    async def flush(self, timeout=-1):
-        self.flush_calls.append(timeout)
-        return 0
-
-    async def close(self):
-        self.close_calls += 1
-
-    def __len__(self):
-        return self.pending
+from kafka_misc.testing import FakeAIOProducer
 
 
 @pytest.fixture

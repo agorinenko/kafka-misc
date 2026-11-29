@@ -14,7 +14,7 @@ class KafkaDeliveryError(KafkaMiscError):
 
 
 class KafkaShutdownError(KafkaMiscError, RuntimeError):
-    """ Операция выполнена после остановки продюсера или консьюмера """
+    """ Операция выполнена после остановки продюсера, консьюмера или админ-клиента """
 
 
 class KafkaConsumeError(KafkaMiscError):
@@ -23,3 +23,7 @@ class KafkaConsumeError(KafkaMiscError):
 
 class KafkaProcessError(KafkaMiscError):
     """ Сообщение не обработано после исчерпания ретраев и не попало в DLQ """
+
+
+class KafkaAdminError(KafkaMiscError):
+    """ Ошибка admin-операций Kafka """
