@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+from confluent_kafka import KafkaError, KafkaException
 
 from kafka_misc.config import KafkaConfig
 from kafka_misc.errors import KafkaConfigError, KafkaDeliveryError, KafkaShutdownError
@@ -121,16 +122,20 @@ async def test_send_and_wait__success(producer, fake_aio_producer):
 
 
 async def test_send_and_wait__error(producer, fake_aio_producer):
-    """ Ошибка доставки пробрасывается как KafkaDeliveryError """
-    fake_aio_producer.next_error = RuntimeError('delivery failed')
+    """ Ошибка доставки пробрасывается как KafkaDeliveryError с кодом librdkafka """
+    fake_aio_producer.next_error = KafkaException(
+        KafkaError(KafkaError.UNKNOWN_TOPIC_OR_PART)
+    )
 
-    with pytest.raises(KafkaDeliveryError):
+    with pytest.raises(KafkaDeliveryError) as ex_info:
         await producer.send_and_wait('events', {'event': 'paid'})
+
+    assert ex_info.value.code == 'UNKNOWN_TOPIC_OR_PART'
 
     await asyncio.sleep(0)
     health = producer.health()
     assert health['failed'] == 1
-    assert 'delivery failed' in health['last_error']
+    assert 'UNKNOWN_TOPIC_OR_PART' in health['last_error']
 
 
 async def test_send_and_wait__timeout(producer, fake_aio_producer):

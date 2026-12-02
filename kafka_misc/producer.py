@@ -18,11 +18,15 @@ import threading
 import time
 from collections.abc import Callable
 
-from confluent_kafka import Producer
+from confluent_kafka import KafkaException, Producer
 from confluent_kafka.aio import AIOProducer
 
 from kafka_misc.config import KafkaConfig, build_producer_conf
-from kafka_misc.errors import KafkaDeliveryError, KafkaShutdownError
+from kafka_misc.errors import (
+    KafkaDeliveryError,
+    KafkaShutdownError,
+    extract_error_code,
+)
 from kafka_misc.serde import encode_json
 
 DEFAULT_LOGGER = logging.getLogger(__name__)
@@ -85,13 +89,19 @@ class SyncProducer:
         if producer is None:
             raise KafkaShutdownError('Продюсер остановлен.')
 
-        producer.produce(
-            topic,
-            encode_json(data),
-            key=key,
-            headers=headers,
-            callback=self._delivery_callback(callback),
-        )
+        try:
+            producer.produce(
+                topic,
+                encode_json(data),
+                key=key,
+                headers=headers,
+                callback=self._delivery_callback(callback),
+            )
+        except KafkaException as ex:
+            raise KafkaDeliveryError(str(ex), code=extract_error_code(ex)) from ex
+        except BufferError as ex:
+            raise KafkaDeliveryError(str(ex)) from ex
+
         producer.poll(0)
 
         with self._stats_lock:
@@ -107,12 +117,13 @@ class SyncProducer:
         """
         timeout_sec = self.config.delivery_timeout_sec if timeout is None else timeout
         deadline = time.monotonic() + timeout_sec
-        state = {'done': False, 'error': None, 'message': None}
+        state = {'done': False, 'error': None, 'code': None, 'message': None}
 
         def on_delivery(err, message):
             state['done'] = True
             state['message'] = message
             state['error'] = err
+            state['code'] = extract_error_code(err)
 
         self.send(topic, data, key=key, headers=headers, callback=on_delivery)
 
@@ -129,7 +140,7 @@ class SyncProducer:
             producer.poll(min(DEFAULT_POLL_INTERVAL_SEC, remaining))
 
         if state['error'] is not None:
-            raise KafkaDeliveryError(str(state['error']))
+            raise KafkaDeliveryError(str(state['error']), code=state['code'])
 
         return state['message']
 
@@ -281,7 +292,7 @@ class AsyncProducer:
         try:
             return future.result()
         except Exception as ex:  # pylint: disable=broad-except
-            raise KafkaDeliveryError(str(ex)) from ex
+            raise KafkaDeliveryError(str(ex), code=extract_error_code(ex)) from ex
 
     async def flush(self, timeout: float | None = None) -> int:
         """ Дожидается доставки накопленных сообщений """

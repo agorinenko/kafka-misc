@@ -1,6 +1,7 @@
 from unittest.mock import ANY
 
 import pytest
+from confluent_kafka import KafkaError, KafkaException
 
 from kafka_misc.config import KafkaConfig
 from kafka_misc.errors import KafkaConfigError, KafkaDeliveryError, KafkaShutdownError
@@ -12,6 +13,7 @@ from kafka_misc.producer import (
     send_message_with_ask,
     shutdown_default_sync_producer,
 )
+from kafka_misc.testing import FakeError, FakeSyncProducer
 
 
 @pytest.fixture
@@ -90,6 +92,28 @@ def test_send__after_close(producer):
         producer.send('events', {'event': 'paid'})
 
 
+def test_send__produce_error(producer, fake_producer_class):
+    """ Ошибка produce оборачивается в KafkaDeliveryError с кодом KafkaError """
+    fake_producer_class.return_value.produce.side_effect = KafkaException(
+        KafkaError(KafkaError.UNKNOWN_TOPIC_OR_PART)
+    )
+
+    with pytest.raises(KafkaDeliveryError) as ex_info:
+        producer.send('events', {'event': 'paid'})
+
+    assert ex_info.value.code == 'UNKNOWN_TOPIC_OR_PART'
+
+
+def test_send__buffer_error(producer, fake_producer_class):
+    """ Переполнение буфера локальной очереди — KafkaDeliveryError без кода """
+    fake_producer_class.return_value.produce.side_effect = BufferError('Local: Queue full')
+
+    with pytest.raises(KafkaDeliveryError) as ex_info:
+        producer.send('events', {'event': 'paid'})
+
+    assert ex_info.value.code is None
+
+
 def test_send_and_wait__success(producer, fake_producer_class):
     """ send_and_wait возвращает сообщение после подтверждения доставки """
     message = object()
@@ -108,17 +132,44 @@ def test_send_and_wait__success(producer, fake_producer_class):
 
 
 def test_send_and_wait__error(producer, fake_producer_class):
-    """ Ошибка доставки пробрасывается как KafkaDeliveryError """
+    """ Ошибка доставки пробрасывается как KafkaDeliveryError с кодом librdkafka """
+    error = FakeError('_ALL_BROKERS_DOWN', 'delivery failed')
+    fake_producer_class.return_value.produce.side_effect = (
+        lambda *args, callback, **kwargs: callback(error, None)
+    )
+
+    with pytest.raises(KafkaDeliveryError) as ex_info:
+        producer.send_and_wait('events', {'event': 'paid'})
+
+    assert ex_info.value.code == '_ALL_BROKERS_DOWN'
+    health = producer.health()
+    assert health['failed'] == 1
+    assert 'delivery failed' in health['last_error']
+
+
+def test_send_and_wait__error_without_code(producer, fake_producer_class):
+    """ Ошибка без code(): поле code остаётся None """
     fake_producer_class.return_value.produce.side_effect = (
         lambda *args, callback, **kwargs: callback(RuntimeError('delivery failed'), None)
     )
 
-    with pytest.raises(KafkaDeliveryError):
+    with pytest.raises(KafkaDeliveryError) as ex_info:
         producer.send_and_wait('events', {'event': 'paid'})
 
-    health = producer.health()
-    assert health['failed'] == 1
-    assert 'delivery failed' in health['last_error']
+    assert ex_info.value.code is None
+
+
+def test_send_and_wait__error_kafka_name(producer, fake_producer_class):
+    """ У KafkaError код берётся по символическому имени, а не по номеру """
+    error = KafkaError(KafkaError.UNKNOWN_TOPIC_OR_PART)
+    fake_producer_class.return_value.produce.side_effect = (
+        lambda *args, callback, **kwargs: callback(error, None)
+    )
+
+    with pytest.raises(KafkaDeliveryError) as ex_info:
+        producer.send_and_wait('events', {'event': 'paid'})
+
+    assert ex_info.value.code == 'UNKNOWN_TOPIC_OR_PART'
 
 
 def test_send_and_wait__timeout(producer, fake_producer_class):
@@ -211,3 +262,19 @@ def test_default__shutdown(fake_producer_class):
 
     assert send_message('events', {'event': 'paid'}) is False
     fake_producer_class.return_value.flush.assert_called_once_with(timeout=30.0)
+
+
+def test_fake_sync_producer__send():
+    """ FakeSyncProducer.send записывает вызов, fail_with пробрасывается """
+    FakeSyncProducer.instances = []
+    producer = FakeSyncProducer(None)
+
+    producer.send('events', {'event': 'paid'}, key='key-1', headers={'a': 'b'})
+
+    assert producer.calls == [
+        {'topic': 'events', 'data': {'event': 'paid'}, 'key': 'key-1', 'headers': {'a': 'b'}},
+    ]
+
+    producer.fail_with = RuntimeError('delivery failed')
+    with pytest.raises(RuntimeError, match='delivery failed'):
+        producer.send('events', {'event': 'paid'})

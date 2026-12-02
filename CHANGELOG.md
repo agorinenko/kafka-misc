@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.1] — 2026-12-02
+
+### Added
+
+- `KafkaMiscError.code` — символический код ошибки librdkafka (например,
+  `UNKNOWN_TOPIC_OR_PART`); `KafkaDeliveryError` из `send()` и `send_and_wait()`
+  обоих продюсеров сохраняет исходный код ошибки. Хелпер
+  `extract_error_code(error)` достаёт код из `KafkaError.name()`, `code()` или
+  `KafkaException.args[0]` и возвращает `None`, если кода нет.
+- `FakeSyncProducer.send()` — фейк покрывает отправку без ожидания подтверждения.
+
+### Changed
+
+- `SyncProducer.send()` оборачивает ошибки librdkafka (`KafkaException`,
+  `BufferError`) в `KafkaDeliveryError` вместо проброса сырых исключений.
+
 ## [0.3.0] — 2026-11-29
 
 ### Added
