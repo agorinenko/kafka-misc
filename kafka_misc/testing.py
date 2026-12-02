@@ -261,7 +261,7 @@ class FakeAIOProducer:  # pylint: disable=too-many-instance-attributes
 
 
 class FakeSyncProducer:
-    """ Заглушка SyncProducer для DLQ """
+    """ Заглушка SyncProducer для тестов """
 
     instances = []
     fail_with = None
@@ -272,6 +272,18 @@ class FakeSyncProducer:
         self.calls = []
         self.close_calls = 0
         FakeSyncProducer.instances.append(self)
+
+    def send(self, topic, data, *, key=None, headers=None,
+             callback=None):  # pylint: disable=unused-argument
+        """ Отправка без ожидания: записывает вызов или raises fail_with """
+        if self.fail_with is not None:
+            raise self.fail_with
+        self.calls.append({
+            'topic': topic,
+            'data': data,
+            'key': key,
+            'headers': headers,
+        })
 
     def send_and_wait(self, topic, data, *, key=None, headers=None,
                       timeout=None):  # pylint: disable=unused-argument
