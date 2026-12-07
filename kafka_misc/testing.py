@@ -92,13 +92,18 @@ class FakeMessage:
 class FakeConsumer:  # pylint: disable=too-many-instance-attributes
     """ Заглушка confluent_kafka.Consumer для тестов
 
-    poll отдает сообщения из queue; на пустой очереди вызывает stop_cb —
-    run() завершается детерминированно, без потоков. poll_error имитирует
-    вызов error_cb из poll(), как это делает librdkafka.
+    consume отдает до num_messages сообщений из queue; на пустой очереди
+    вызывает stop_cb — run() завершается детерминированно, без потоков.
+    poll оставлен для прямого использования. poll_error имитирует вызов
+    error_cb из consume()/poll(), как это делает librdkafka. Поведение
+    commit настраивается через next_commit_error (исключение) и
+    next_commit_results (список TopicPartition-подобных объектов с .err).
     """
 
     instances = []
     next_queue = []
+    next_commit_error = None
+    next_commit_results: list = []
 
     def __init__(self, conf, **kwargs):
         self.conf = conf
@@ -106,7 +111,11 @@ class FakeConsumer:  # pylint: disable=too-many-instance-attributes
         self.queue = list(FakeConsumer.next_queue)
         self.subscribe_calls = []
         self.poll_timeouts = []
+        self.consume_timeouts = []
+        self.consume_sizes = []
         self.commits = []
+        self.commit_error = FakeConsumer.next_commit_error
+        self.commit_results = list(FakeConsumer.next_commit_results)
         self.unsubscribe_calls = 0
         self.close_calls = 0
         self.stop_cb = None
@@ -132,9 +141,25 @@ class FakeConsumer:  # pylint: disable=too-many-instance-attributes
             self.stop_cb()
         return None
 
+    def consume(self, num_messages=1, timeout=None):
+        """ Пачка до num_messages сообщений из очереди (или []), с имитацией error_cb """
+        self.consume_timeouts.append(timeout)
+        self.consume_sizes.append(num_messages)
+        if self.poll_error is not None:
+            self.kwargs['error_cb'](self.poll_error)
+        messages = [self.queue.pop(0) for _ in range(min(num_messages, len(self.queue)))]
+        if messages:
+            return messages
+        if self.stop_cb is not None:
+            self.stop_cb()
+        return []
+
     def commit(self, message=None, asynchronous=False):
-        """ Ручной коммит offset """
+        """ Ручной коммит offset: journal + настраиваемый результат/ошибка """
+        if self.commit_error is not None:
+            raise self.commit_error
         self.commits.append({'message': message, 'asynchronous': asynchronous})
+        return list(self.commit_results)
 
     def unsubscribe(self):
         """ Отписка от топиков """
@@ -148,13 +173,18 @@ class FakeConsumer:  # pylint: disable=too-many-instance-attributes
 class FakeAIOConsumer:  # pylint: disable=too-many-instance-attributes
     """ Заглушка confluent_kafka.aio.AIOConsumer для тестов
 
-    consume отдает сообщения из queue; на пустой очереди вызывает stop_cb —
-    run() завершается детерминированно. poll_error имитирует всплытие
-    raise из error_cb через ожидающий вызов consume(), как это делает обертка.
+    consume отдает до num_messages сообщений из queue; на пустой очереди
+    вызывает stop_cb — run() завершается детерминированно. poll_error
+    имитирует всплытие raise из error_cb через ожидающий вызов consume(),
+    как это делает обертка. Поведение commit настраивается через
+    next_commit_error (исключение) и next_commit_results (список
+    TopicPartition-подобных объектов с .err).
     """
 
     instances = []
     next_queue = []
+    next_commit_error = None
+    next_commit_results: list = []
 
     def __init__(self, conf, **kwargs):
         self.conf = conf
@@ -162,7 +192,10 @@ class FakeAIOConsumer:  # pylint: disable=too-many-instance-attributes
         self.queue = list(FakeAIOConsumer.next_queue)
         self.subscribe_calls = []
         self.consume_timeouts = []
+        self.consume_sizes = []
         self.commits = []
+        self.commit_error = FakeAIOConsumer.next_commit_error
+        self.commit_results = list(FakeAIOConsumer.next_commit_results)
         self.unsubscribe_calls = 0
         self.close_calls = 0
         self.stop_cb = None
@@ -177,20 +210,25 @@ class FakeAIOConsumer:  # pylint: disable=too-many-instance-attributes
             'on_revoke': on_revoke,
         })
 
-    async def consume(self, num_messages=1, timeout=None):  # pylint: disable=unused-argument
-        """ Пачка сообщений из очереди (или []), с имитацией error_cb """
+    async def consume(self, num_messages=1, timeout=None):
+        """ Пачка до num_messages сообщений из очереди (или []), с имитацией error_cb """
         self.consume_timeouts.append(timeout)
+        self.consume_sizes.append(num_messages)
         if self.poll_error is not None:
             await self.conf['error_cb'](self.poll_error)
-        if self.queue:
-            return [self.queue.pop(0)]
+        messages = [self.queue.pop(0) for _ in range(min(num_messages, len(self.queue)))]
+        if messages:
+            return messages
         if self.stop_cb is not None:
             self.stop_cb()
         return []
 
     async def commit(self, message=None, asynchronous=False):
-        """ Ручной коммит offset """
+        """ Ручной коммит offset: journal + настраиваемый результат/ошибка """
+        if self.commit_error is not None:
+            raise self.commit_error
         self.commits.append({'message': message, 'asynchronous': asynchronous})
+        return list(self.commit_results)
 
     async def unsubscribe(self):
         """ Отписка от топиков """

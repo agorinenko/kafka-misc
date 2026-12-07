@@ -90,6 +90,8 @@ def test_from_mapping__bare_names():
     ({'SASL_PLAIN_PASSWORD': 'secret'}, 'sasl_password', 'secret'),
     ({'SERVER_ID': 'service-1'}, 'client_id', 'service-1'),
     ({'SERVERS_GROUP_ID': 'logs-group'}, 'group_id', 'logs-group'),
+    ({'KAFKA_CONSUMER_NUM_MESSAGES': '5'}, 'consumer_batch_size', 5),
+    ({'KAFKA_CONSUMER_BATCH_SIZE': '4'}, 'consumer_batch_size', 4),
     ({'KAFKA_PRODUCER_MAX_WORKERS': '8'}, 'max_workers', 8),
     ({'KAFKA_PRODUCER_BATCH_SIZE': '500'}, 'aio_batch_size', 500),
     ({'KAFKA_PRODUCER_BUFFER_TIMEOUT': '0.5'}, 'aio_buffer_timeout', 0.5),
@@ -314,6 +316,24 @@ def test_validate_consumer__requires_group_id():
     """ Без group_id конфигурация консьюмера невалидна """
     with pytest.raises(KafkaConfigError):
         KafkaConfig(bootstrap_servers='localhost:9092').validate_consumer()
+
+
+@pytest.mark.parametrize('batch_size', [0, -1, 2.5, True, 1_000_001])
+def test_validate_consumer__invalid_batch_size(batch_size):
+    """ consumer_batch_size вне целого диапазона 1…1_000_000 отклоняется """
+    config = KafkaConfig(
+        bootstrap_servers='localhost:9092',
+        group_id='logs-group',
+        consumer_batch_size=batch_size,
+    )
+
+    with pytest.raises(KafkaConfigError):
+        config.validate_consumer()
+
+
+def test_consumer_batch_size__default_single():
+    """ По умолчанию пачка — одно сообщение (совместимость с 0.3.x) """
+    assert KafkaConfig().consumer_batch_size == 1
 
 
 def test_validate_consumer__invalid_protocol():

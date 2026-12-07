@@ -150,6 +150,39 @@ finally:
 `stop()` вызывается из event loop; из другого потока — через
 `loop.call_soon_threadsafe(consumer.stop)`.
 
+### Батч-режим консюмера
+
+`consumer_batch_size` (по умолчанию `1`) задает, сколько сообщений `run()`
+читает за одну итерацию `consume()`. Обработка остается поштучной: для каждого
+сообщения вызывается `handler`, работают его ретраи и DLQ. Отличается только
+коммит: в батч-режиме позиция подтверждается **один раз после обработки всей
+пачки** (все сообщения обработаны или отправлены в DLQ), а не после каждого
+сообщения:
+
+```python
+from kafka_misc import KafkaConfig, SyncConsumer
+
+# consumer_batch_size берется из KAFKA_CONSUMER_BATCH_SIZE
+# (исторический алиас KAFKA_CONSUMER_NUM_MESSAGES)
+config = KafkaConfig.from_object(settings)
+consumer = SyncConsumer(config)
+consumer.subscribe(['events'])
+
+try:
+    consumer.run(handler)
+finally:
+    consumer.close()
+```
+
+Остановка `stop()` или исключение в середине пачки оставляет пачку
+неподтвержденной, а экземпляр — непригодным к переиспользованию: позиция
+librdkafka уже сдвинута за необработанные сообщения, поэтому повторные
+`run()`/`commit()` на таком экземпляре завершаются `KafkaShutdownError`.
+Сообщения доставляются заново новому экземпляру после `close()` (at-least-once
+— дубликаты вместо потерь). Батч уменьшает число `commit`-запросов, но время
+обработки всей пачки (включая ретраи) должно укладываться в
+`max_poll_interval_ms`.
+
 ### Admin-операции
 
 Создание топиков и чтение метаданных кластера. Клиент синхронный; из
@@ -220,6 +253,7 @@ admin.close()
 | `group_id`              | `KAFKA_GROUP_ID`, `SERVERS_GROUP_ID` | `''` (обязателен для консьюмера) |
 | `auto_offset_reset`     | `KAFKA_AUTO_OFFSET_RESET`            | `earliest`                       |
 | `poll_timeout`          | `KAFKA_POLL_TIMEOUT`                 | `1.0` (секунды, не миллисекунды) |
+| `consumer_batch_size`   | `KAFKA_CONSUMER_BATCH_SIZE`, `KAFKA_CONSUMER_NUM_MESSAGES` | `1` (пачка — одно сообщение) |
 | `max_retries`           | `KAFKA_MAX_RETRIES`                  | `3`                              |
 | `retry_delay`           | `KAFKA_RETRY_DELAY`                  | `1.0` (секунды)                  |
 | `dead_letter_topic`     | `KAFKA_DEAD_LETTER_TOPIC`            | `None` (DLQ выключен)            |
@@ -227,10 +261,11 @@ admin.close()
 | `session_timeout_ms`    | `KAFKA_SESSION_TIMEOUT_MS`           | `45000`                          |
 | `max_poll_interval_ms`  | `KAFKA_MAX_POLL_INTERVAL_MS`         | `300000`                         |
 
-Чтение и обработка идут последовательно в `run()`: librdkafka следит за
-интервалом между `poll()`, поэтому суммарное время обработки одного
-сообщения (включая ретраи и паузы `retry_delay`) должно быть меньше
-`max_poll_interval_ms`, иначе консьюмер покинет группу.
+Чтение и обработка идут последовательно в `run()`: за итерацию читается пачка
+до `consumer_batch_size` сообщений, они обрабатываются поштучно. librdkafka
+следит за интервалом между вызовами `consume()`, поэтому суммарное время
+обработки одной пачки (включая ретраи и паузы `retry_delay`) должно быть
+меньше `max_poll_interval_ms`, иначе консьюмер покинет группу.
 
 ### Админ-клиент
 
@@ -269,8 +304,9 @@ admin.close()
   `max_in_flight_requests_per_connection<=5`.
 
 `config.validate_consumer()` вызывается при старте консьюмера: те же
-проверки подключения плюс обязательный `group_id`; продюсерские ограничения
-идемпотентности к консьюмеру не применяются.
+проверки подключения плюс обязательный `group_id` и `consumer_batch_size` —
+целое от 1 до 1 000 000; продюсерские ограничения идемпотентности к консьюмеру
+не применяются.
 
 `config.validate_admin()` вызывается при старте админ-клиента: проверки
 подключения плюс `topic_num_partitions`/`topic_replication_factor` равны `-1`
@@ -298,11 +334,21 @@ admin.close()
 
 ## Семантика обработки (консьюмеры)
 
-- At-least-once: `run(handler)` коммитит offset каждого сообщения вручную и
-  только после успешного `handler`. Дубли возможны при падении до коммита,
-  потерь — нет (в отличие от коммита до обработки).
+- At-least-once: `run(handler)` коммитит позицию вручную — в батч-режиме один
+  раз после успешной обработки всей пачки (по умолчанию пачка — одно
+  сообщение). Дубли возможны при падении до коммита, потерь — нет (в отличие
+  от коммита до обработки) при условии, что после аварийного выхода
+  используется новый экземпляр консьюмера.
 - Ошибку `handler` консьюмер повторяет до `max_retries` раз с паузой
   `retry_delay`; остановка `stop()` во время паузы завершает цикл без коммита.
+- `stop()` или исключение в середине пачки оставляет пачку неподтвержденной:
+  недочитанные сообщения будут доставлены повторно новому экземпляру после
+  `close()`. Переиспользование вышедшего из середины пачки экземпляра запрещено:
+  `run()`/`commit()` на нем завершаются `KafkaShutdownError` (позиция уже
+  сдвинута за необработанные сообщения, коммит подтвердил бы их молча).
+- Ошибки коммита (`KafkaException` или `err` у отдельных `TopicPartition`
+  результата) превращаются в `KafkaConsumeError`; счетчик `committed` при этом
+  не растет.
 - После исчерпания ретраев: с настроенным `dead_letter_topic` сообщение
   отправляется в DLQ **без перекодирования** (исходные `value`/`key`) с
   заголовками `orig_topic`/`orig_partition`/`orig_offset`/`error`; offset
@@ -328,7 +374,9 @@ producer.health()
 `delivered`, `failed`, `last_error`; асинхронный дополнительно — `pending`
 (размер буфера AIOProducer). Консьюмеры возвращают: `healthy`, `enabled`,
 `started`, `consumed`, `processed`, `failed` (неуспешные вызовы handler),
-`retried`, `dead_lettered`, `committed`, `last_error`. Админ-клиент возвращает:
+`retried`, `dead_lettered`, `committed` (число подтвержденных позиций: в
+батч-режиме один коммит на пачку, поэтому `committed <= processed`),
+`last_error`. Админ-клиент возвращает:
 `healthy`, `enabled`, `started`, `created`, `failed`, `last_error`. Значения
 подходят для health-эндпоинта сервиса.
 
@@ -352,10 +400,14 @@ from kafka_misc.testing import (
 )
 ```
 
-Фейки записывают вызовы (`subscribe_calls`, `poll_timeouts`, `commits`,
-`produce_calls`, `create_topics_calls` и т.д.) и управляются через
-class-атрибуты (`instances`, `next_queue`, `next_error`, `next_topics`).
-Состояние сбрасывается фикстурой перед каждым тестом:
+Фейки записывают вызовы (`subscribe_calls`, `poll_timeouts`, `consume_timeouts`,
+`consume_sizes`, `commits`, `produce_calls`, `create_topics_calls` и т.д.) и
+управляются через class-атрибуты (`instances`, `next_queue`, `next_error`,
+`next_topics`, `next_commit_error`, `next_commit_results`). Консьюмер-фейки
+отдают из `consume()` до `num_messages` сообщений. Внимание: с 0.4 `run()`
+вызывает `consume()`, поэтому в `poll_timeouts` записей не появляется —
+проверяйте `consume_timeouts`/`consume_sizes`. Состояние сбрасывается
+фикстурой перед каждым тестом:
 
 ```python
 @pytest.fixture(autouse=True)

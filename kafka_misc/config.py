@@ -17,6 +17,10 @@ SECURITY_PROTOCOLS = ('PLAINTEXT', 'SSL', 'SASL_PLAINTEXT', 'SASL_SSL')
 SSL_PROTOCOLS = ('SSL', 'SASL_SSL')
 SASL_PROTOCOLS = ('SASL_PLAINTEXT', 'SASL_SSL')
 
+# Верхняя граница пачки консьюмера: больше 1 000 000 confluent-kafka отклоняет
+# ValueError'ом, такие значения — ошибка конфигурации, а не ошибка Kafka.
+CONSUMER_BATCH_SIZE_MAX = 1_000_000
+
 # Исторические имена env-переменных сервисов: проверяются после канонических
 # KAFKA_* и перед «голыми» именами полей.
 DEFAULT_ALIASES: dict[str, tuple[str, ...]] = {
@@ -29,6 +33,7 @@ DEFAULT_ALIASES: dict[str, tuple[str, ...]] = {
     'sasl_password': ('SASL_PLAIN_PASSWORD',),
     'client_id': ('SERVER_ID',),
     'group_id': ('SERVERS_GROUP_ID',),
+    'consumer_batch_size': ('KAFKA_CONSUMER_NUM_MESSAGES',),
     'max_workers': ('KAFKA_PRODUCER_MAX_WORKERS',),
     'aio_batch_size': ('KAFKA_PRODUCER_BATCH_SIZE',),
     'aio_buffer_timeout': ('KAFKA_PRODUCER_BUFFER_TIMEOUT',),
@@ -136,6 +141,7 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
     heartbeat_interval_ms: int = 3000
     session_timeout_ms: int = 45000
     max_poll_interval_ms: int = 300000
+    consumer_batch_size: int = 1
 
     # Админ-клиент
     topic_num_partitions: int = -1
@@ -226,6 +232,13 @@ class KafkaConfig:  # pylint: disable=too-many-instance-attributes
 
         if not self.group_id:
             raise KafkaConfigError('Не задан KAFKA_GROUP_ID.')
+
+        if (not isinstance(self.consumer_batch_size, int) or isinstance(self.consumer_batch_size, bool)
+                or not 1 <= self.consumer_batch_size <= CONSUMER_BATCH_SIZE_MAX):
+            raise KafkaConfigError(
+                f'KAFKA_CONSUMER_BATCH_SIZE/KAFKA_CONSUMER_NUM_MESSAGES="{self.consumer_batch_size}" '
+                f'должен быть целым числом от 1 до {CONSUMER_BATCH_SIZE_MAX}.'
+            )
 
     def validate_admin(self) -> None:
         """ Проверяет конфигурацию перед запуском админ-клиента
