@@ -2,7 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from confluent_kafka import KafkaError
+from confluent_kafka import KafkaError, KafkaException
 
 from kafka_misc.consumer import AsyncConsumer
 from kafka_misc.errors import (
@@ -26,6 +26,8 @@ def fake_kafka(mocker):
     """ Подменяет AIOConsumer и SyncProducer, сбрасывает состояние заглушек """
     FakeAIOConsumer.instances = []
     FakeAIOConsumer.next_queue = []
+    FakeAIOConsumer.next_commit_error = None
+    FakeAIOConsumer.next_commit_results = []
     FakeSyncProducer.instances = []
     FakeSyncProducer.fail_with = None
     mocker.patch('kafka_misc.consumer.AIOConsumer', FakeAIOConsumer)
@@ -82,12 +84,13 @@ async def test_subscribe__empty_topics():
 
 
 async def test_run__poll_timeout_seconds():
-    """ poll_timeout передается в consume в секундах """
-    consumer, instance = await start_consumer(make_config(poll_timeout=0.25))
+    """ poll_timeout и consumer_batch_size передаются в consume """
+    consumer, instance = await start_consumer(make_config(poll_timeout=0.25, consumer_batch_size=3))
 
     await consumer.run(lambda message: None)
 
     assert instance.consume_timeouts[0] == 0.25
+    assert instance.consume_sizes[0] == 3
 
 
 async def test_run__processes_then_commits():
@@ -104,7 +107,7 @@ async def test_run__processes_then_commits():
     await consumer.run(handler)
 
     assert handled == [first, second]
-    assert [call['message'] for call in instance.commits] == [first, second]
+    assert [call['message'] for call in instance.commits] == [None, None]
     assert all(call['asynchronous'] is False for call in instance.commits)
     assert FakeSyncProducer.instances == []
     health = consumer.health()
@@ -123,6 +126,246 @@ async def test_run__sync_handler_supported():
 
     assert len(handled) == 1
     assert len(instance.commits) == 1
+
+
+async def test_run__batch_commits_once():
+    """ Пачка обрабатывается поштучно, но коммитится одним коммитом позиции """
+    FakeAIOConsumer.next_queue = [FakeMessage(offset=1), FakeMessage(offset=2), FakeMessage(offset=3)]
+    consumer, instance = await start_consumer(make_config(consumer_batch_size=3))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+
+    await consumer.run(handler)
+
+    assert len(handled) == 3
+    assert [call['message'] for call in instance.commits] == [None]
+    health = consumer.health()
+    assert health['consumed'] == 3
+    assert health['processed'] == 3
+    assert health['committed'] == 1
+
+
+async def test_run__batch_stop_mid_batch_no_commit():
+    """ stop() в середине пачки оставляет пачку неподтвержденной """
+    FakeAIOConsumer.next_queue = [FakeMessage(offset=1), FakeMessage(offset=2), FakeMessage(offset=3)]
+    consumer, instance = await start_consumer(make_config(consumer_batch_size=3))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+        if len(handled) == 2:
+            consumer.stop()
+
+    await consumer.run(handler)
+
+    assert len(handled) == 2
+    assert instance.commits == []
+    assert consumer.health()['processed'] == 2
+
+
+async def test_run__batch_error_mid_batch_no_commit():
+    """ Ошибка обработки в середине пачки без DLQ — KafkaProcessError без коммита """
+    FakeAIOConsumer.next_queue = [FakeMessage(offset=1), FakeMessage(offset=2), FakeMessage(offset=3)]
+    consumer, instance = await start_consumer(make_config(consumer_batch_size=3, max_retries=0))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+        if len(handled) == 2:
+            raise ValueError('bad payload')
+
+    with pytest.raises(KafkaProcessError):
+        await consumer.run(handler)
+
+    assert len(handled) == 2
+    assert instance.commits == []
+    health = consumer.health()
+    assert health['processed'] == 1
+    assert health['failed'] == 1
+
+
+async def test_run__batch_dlq_mid_batch_commits_once():
+    """ Ядовитое сообщение пачки уходит в DLQ, позиция пачки коммитится один раз """
+    poison = FakeMessage(value=b'bad-2', key=b'key-2', partition=1, offset=2)
+    FakeAIOConsumer.next_queue = [
+        FakeMessage(value=b'ok-1', offset=1), poison, FakeMessage(value=b'ok-3', offset=3),
+    ]
+    consumer, instance = await start_consumer(make_config(
+        consumer_batch_size=3, max_retries=0, dead_letter_topic='logs-dlq',
+    ))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+        if len(handled) == 2:
+            raise ValueError('bad payload')
+
+    await consumer.run(handler)
+
+    producer = FakeSyncProducer.instances[0]
+    assert len(producer.calls) == 1
+    call = producer.calls[0]
+    assert call['topic'] == 'logs-dlq'
+    assert call['data'] == b'bad-2'
+    assert call['key'] == b'key-2'
+    assert call['headers'] == {
+        'orig_topic': 'events',
+        'orig_partition': '1',
+        'orig_offset': '2',
+        'error': 'bad payload',
+    }
+    assert [call['message'] for call in instance.commits] == [None]
+    health = consumer.health()
+    assert health['processed'] == 2
+    assert health['dead_lettered'] == 1
+    assert health['committed'] == 1
+
+
+async def test_run__batch_eof_skipped_within_batch():
+    """ EOF-событие внутри пачки пропускается, остальные сообщения обрабатываются """
+    FakeAIOConsumer.next_queue = [
+        FakeMessage(offset=1),
+        FakeMessage(error=FakeError(KafkaError._PARTITION_EOF)),
+        FakeMessage(offset=3),
+    ]
+    consumer, instance = await start_consumer(make_config(consumer_batch_size=3))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+
+    await consumer.run(handler)
+
+    assert len(handled) == 2
+    assert [call['message'] for call in instance.commits] == [None]
+    assert consumer.health()['consumed'] == 2
+
+
+async def test_run__batch_only_service_events_no_commit():
+    """ Пачка из одних сервисных событий (EOF/UNKNOWN_TOPIC) не коммитится """
+    FakeAIOConsumer.next_queue = [
+        FakeMessage(error=FakeError(KafkaError._PARTITION_EOF)),
+        FakeMessage(error=FakeError(KafkaError.UNKNOWN_TOPIC_OR_PART)),
+        FakeMessage(error=FakeError(KafkaError._PARTITION_EOF)),
+    ]
+    consumer, instance = await start_consumer(make_config(consumer_batch_size=3))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+
+    await consumer.run(handler)
+
+    assert handled == []
+    assert instance.commits == []
+    assert consumer.health()['consumed'] == 0
+
+
+async def test_run__batch_partial_commits_once():
+    """ Частичная пачка (consume вернул меньше batch_size) обрабатывается и коммитится """
+    FakeAIOConsumer.next_queue = [FakeMessage(offset=1), FakeMessage(offset=2)]
+    consumer, instance = await start_consumer(make_config(consumer_batch_size=5))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+
+    await consumer.run(handler)
+
+    assert len(handled) == 2
+    assert [call['message'] for call in instance.commits] == [None]
+    health = consumer.health()
+    assert health['consumed'] == 2
+    assert health['committed'] == 1
+
+
+async def test_run__restart_required_after_mid_batch_stop():
+    """ Выход из середины пачки делает экземпляр непригодным: run/commit запрещены """
+    FakeAIOConsumer.next_queue = [FakeMessage(offset=1), FakeMessage(offset=2)]
+    consumer, instance = await start_consumer(make_config(consumer_batch_size=2))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+        consumer.stop()
+
+    await consumer.run(handler)
+
+    assert len(handled) == 1
+    assert instance.commits == []
+    with pytest.raises(KafkaShutdownError):
+        await consumer.run(handled.append)
+    with pytest.raises(KafkaShutdownError):
+        await consumer.commit()
+
+
+async def test_run__cancel_task_mid_batch_abandons():
+    """ Отмена задачи run() в середине пачки: коммита нет, экземпляр непригоден """
+    FakeAIOConsumer.next_queue = [FakeMessage(offset=1), FakeMessage(offset=2)]
+    consumer, instance = await start_consumer(make_config(consumer_batch_size=2))
+    handled = []
+
+    async def handler(message):
+        handled.append(message)
+        if len(handled) == 1:
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(consumer.run(handler))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert instance.commits == []
+    with pytest.raises(KafkaShutdownError):
+        await consumer.run(handled.append)
+
+
+async def test_run__stop_before_retry_zero_delay():
+    """ stop() перед ретраем с retry_delay=0 работает как у SyncConsumer: без коммита """
+    FakeAIOConsumer.next_queue = [FakeMessage()]
+    consumer, instance = await start_consumer(make_config(max_retries=3, retry_delay=0.0))
+
+    async def handler(message):
+        consumer.stop()
+        raise RuntimeError('temporary')
+
+    await consumer.run(handler)
+
+    assert instance.commits == []
+    health = consumer.health()
+    assert health['failed'] == 1
+    assert health['retried'] == 0
+    assert health['processed'] == 0
+    assert FakeSyncProducer.instances == []
+
+
+async def test_commit__partition_error_raises():
+    """ per-partition ошибка .err результата commit — KafkaConsumeError без счетчика """
+    FakeAIOConsumer.next_commit_results = [
+        SimpleNamespace(topic='events', partition=0, err=FakeError(27, 'Invalid session')),
+    ]
+    consumer, _ = await start_consumer(make_config())
+
+    with pytest.raises(KafkaConsumeError):
+        await consumer.commit()
+
+    health = consumer.health()
+    assert health['committed'] == 0
+    assert 'Invalid session' in health['last_error']
+
+
+async def test_commit__kafka_exception_wrapped():
+    """ KafkaException из commit оборачивается KafkaConsumeError с кодом """
+    FakeAIOConsumer.next_commit_error = KafkaException(KafkaError(KafkaError._STATE, 'Wrong state'))
+    consumer, _ = await start_consumer(make_config())
+
+    with pytest.raises(KafkaConsumeError) as exc_info:
+        await consumer.commit()
+
+    assert consumer.health()['committed'] == 0
+    assert exc_info.value.code
 
 
 async def test_run__retries_then_success():
@@ -257,7 +500,7 @@ async def test_run__dlq_preserves_message():
         'orig_offset': '41',
         'error': 'bad payload',
     }
-    assert [commit['message'] for commit in instance.commits] == [message]
+    assert [commit['message'] for commit in instance.commits] == [None]
     health = consumer.health()
     assert health['dead_lettered'] == 1
     assert health['processed'] == 0

@@ -2,6 +2,16 @@
 
 Гарантия обработки at-least-once: offset коммитится вручную, только после
 успешной обработки сообщения (или после отправки в dead-letter topic).
+За итерацию run() читается пачка до consumer_batch_size сообщений: они
+обрабатываются поштучно, а позиция коммитится один раз после обработки всей
+пачки; остановка или ошибка в середине пачки оставляет ее неподтвержденной
+(сообщения будут доставлены повторно новым экземпляром консьюмера).
+
+Экземпляр, вышедший из run() с неразрешенным хвостом пачки, переиспользовать
+нельзя: позиции librdkafka уже сдвинуты за необработанные сообщения, и
+следующий коммит подтвердил бы их молча. Повторные run()/commit() на таком
+экземпляре завершаются KafkaShutdownError — требуется close() и новый
+консьюмер.
 
 При ошибке handler выполняется до max_retries ретраев с паузой retry_delay;
 после исчерпания ретраев сообщение отправляется в DLQ, если задан
@@ -24,7 +34,7 @@ import logging
 import threading
 from collections.abc import Awaitable, Callable, Sequence
 
-from confluent_kafka import Consumer, KafkaError, Message
+from confluent_kafka import Consumer, KafkaError, KafkaException, Message
 from confluent_kafka.aio import AIOConsumer
 
 from kafka_misc.config import KafkaConfig, build_consumer_conf
@@ -32,6 +42,7 @@ from kafka_misc.errors import (
     KafkaConsumeError,
     KafkaProcessError,
     KafkaShutdownError,
+    extract_error_code,
 )
 from kafka_misc.producer import SyncProducer
 
@@ -83,7 +94,7 @@ def _fatal_consume_error(err) -> KafkaConsumeError | None:
 
 
 def _as_async_callback(callback: Callable | None) -> Callable | None:
-    """ AIOConsumer awaited-вызывает все колбэки: синхронные обертываются """
+    """ AIOConsumer calls all callbacks via await: synchronous ones are wrapped """
     if callback is None or asyncio.iscoroutinefunction(callback):
         return callback
 
@@ -91,6 +102,46 @@ def _as_async_callback(callback: Callable | None) -> Callable | None:
         return callback(*args, **kwargs)
 
     return wrapper
+
+
+# Выход из середины пачки сдвигает позицию librdkafka за необработанные
+# сообщения; следующий коммит на этом же экземпляре подтвердил бы их молча.
+RESTART_REQUIRED = (
+    'Консьюмер вышел из середины пачки: экземпляр переиспользовать нельзя, '
+    'выполните close() и создайте новый консьюмер.'
+)
+
+
+def _classify_message_error(message: Message, logger: logging.Logger) -> bool:
+    """ True — сервисное событие, сообщение пропускается без обработки
+
+    EOF и транзиентная ошибка отсутствия топика — не лог-записи; прочие
+    ошибки сообщений фатальны для чтения: KafkaConsumeError.
+    """
+    error = message.error()
+    if error is None:
+        return False
+    if error.code() == PARTITION_EOF_CODE:
+        return True
+    if error.code() == UNKNOWN_TOPIC_OR_PART_CODE:
+        logger.debug('Топик еще не существует: %s', error)
+        return True
+    raise KafkaConsumeError(f'Ошибка чтения из Kafka: {error}')
+
+
+def _commit_error_text(results) -> str | None:
+    """ Описание частичного отказа коммита по партициям или None
+
+    commit(asynchronous=False) возвращает TopicPartition с .err на каждую
+    партицию; ошибка уровня клиента приходит исключением у вызывающего кода.
+    """
+    failed = []
+    for tp in results or ():
+        err = getattr(tp, 'err', None)
+        code = err.code() if callable(getattr(err, 'code', None)) else err
+        if code:
+            failed.append(f'{tp.topic}:{tp.partition}: {err}')
+    return 'Ошибка коммита: ' + ', '.join(failed) if failed else None
 
 
 class SyncConsumer:  # pylint: disable=too-many-instance-attributes
@@ -110,6 +161,7 @@ class SyncConsumer:  # pylint: disable=too-many-instance-attributes
         self._dlq_producer: SyncProducer | None = None
         self._stop_event = threading.Event()
         self._closed = False
+        self._batch_abandoned = False
         self._stats = {
             'consumed': 0,
             'processed': 0,
@@ -164,36 +216,84 @@ class SyncConsumer:  # pylint: disable=too-many-instance-attributes
     def run(self, handler: Callable[[Message], None]) -> None:
         """ Блокирующий цикл обработки до stop() или фатальной ошибки
 
-        Каждое сообщение: handler(message), затем ручной коммит offset.
+        За итерацию читается пачка до consumer_batch_size сообщений. Каждое
+        сообщение обрабатывается поштучно (ретраи/DLQ на сообщение), один
+        коммит позиции выполняется после обработки всей пачки; остановка или
+        ошибка в середине пачки оставляет ее неподтвержденной, а экземпляр —
+        непригодным к переиспользованию (см. commit()).
         KafkaConsumeError — ошибка чтения из librdkafka (кроме EOF и транзиентной
         ошибки отсутствия топика) и фатальные ошибки подключения из error_cb
         (аутентификация, недоступность брокеров);
         KafkaProcessError — обработка не удалась, DLQ не настроен.
-        Счетчики health: consumed — полученные сообщения, failed — неуспешные
-        вызовы handler, retried — выполненные повторы, processed и committed —
-        обработанные и закоммиченные сообщения, dead_lettered — отправленные
-        в DLQ, last_error — текст последней ошибки.
+        Счетчики health: consumed — сообщения, переданные в обработку (после
+        останова в середине пачки — не считаются), failed — неуспешные вызовы
+        handler, retried — выполненные повторы, processed — обработанные
+        сообщения, committed — подтвержденные позиции (в батч-режиме один
+        коммит на пачку), dead_lettered — отправленные в DLQ, last_error —
+        текст последней ошибки.
         """
         consumer = self._require_consumer()
+        if self._batch_abandoned:
+            raise KafkaShutdownError(RESTART_REQUIRED)
         while not self._stop_event.is_set():
-            message = consumer.poll(self.config.poll_timeout)
-            if message is None:
+            messages = consumer.consume(
+                num_messages=self.config.consumer_batch_size,
+                timeout=self.config.poll_timeout,
+            )
+            if not messages:
                 continue
-            error = message.error()
-            if error is not None:
-                if error.code() == PARTITION_EOF_CODE:
+            self._run_batch(messages, handler)
+
+    def _run_batch(self, messages: list[Message],
+                   handler: Callable[[Message], None]) -> None:
+        """ Поштучная обработка пачки и один коммит позиции после нее
+
+        Коммит выполняется, только если все сообщения пачки разрешены (успех
+        или DLQ); остановка или исключение в середине пачки оставляет ее
+        неподтвержденной и помечает экземпляр непригодным (позиция уже сдвинута
+        за необработанные сообщения).
+        """
+        completed = False
+        try:
+            resolved = 0
+            for message in messages:
+                if _classify_message_error(message, self.logger):
                     continue
-                if error.code() == UNKNOWN_TOPIC_OR_PART_CODE:
-                    self.logger.debug('Топик еще не существует: %s', error)
-                    continue
-                raise KafkaConsumeError(f'Ошибка чтения из Kafka: {error}')
-            self._bump('consumed')
-            self._process(message, handler)
+                if self._stop_event.is_set():
+                    return
+                self._bump('consumed')
+                if not self._process(message, handler):
+                    return
+                resolved += 1
+            if resolved:
+                self.commit()
+            completed = True
+        finally:
+            if not completed:
+                self._batch_abandoned = True
 
     def commit(self, message: Message | None = None) -> None:
-        """ Ручной коммит offset сообщения (или всей позиции назначения) """
+        """ Ручной коммит offset сообщения (или позиции всех партиций назначения)
+
+        Ошибки коммита (KafkaException или per-partition .err) —
+        KafkaConsumeError, счетчик committed не растет. На экземпляре,
+        вышедшем из середины пачки, коммит запрещен (KafkaShutdownError):
+        позиция уже сдвинута за необработанные сообщения.
+        """
         consumer = self._require_consumer()
-        consumer.commit(message=message, asynchronous=False)
+        if self._batch_abandoned:
+            raise KafkaShutdownError(RESTART_REQUIRED)
+        try:
+            results = consumer.commit(message=message, asynchronous=False)
+        except KafkaException as ex:
+            self._set_last_error(str(ex))
+            raise KafkaConsumeError(
+                f'Ошибка коммита: {ex}', code=extract_error_code(ex),
+            ) from ex
+        error_text = _commit_error_text(results)
+        if error_text is not None:
+            self._set_last_error(error_text)
+            raise KafkaConsumeError(error_text)
         self._bump('committed')
 
     def stop(self) -> None:
@@ -229,14 +329,19 @@ class SyncConsumer:  # pylint: disable=too-many-instance-attributes
             **stats,
         }
 
-    def _process(self, message: Message, handler: Callable[[Message], None]) -> None:
-        """ Обработка сообщения с ретраями; после успеха или DLQ — коммит """
+    def _process(self, message: Message, handler: Callable[[Message], None]) -> bool:
+        """ Обработка сообщения с ретраями; True — сообщение разрешено
+
+        Offset не коммитится: позицию подтверждает _run_batch одним коммитом
+        после всей пачки. False — остановка во время паузы ретрая, сообщение
+        не обработано.
+        """
         last_error: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
             if attempt:
                 if self._stop_event.wait(self.config.retry_delay):
                     self.logger.info('Остановка во время паузы ретрая: offset не закоммичен.')
-                    return
+                    return False
                 self._bump('retried')
             try:
                 handler(message)
@@ -247,13 +352,13 @@ class SyncConsumer:  # pylint: disable=too-many-instance-attributes
                 continue
 
             self._bump('processed')
-            self.commit(message)
-            return
+            return True
 
         self._handle_failure(message, last_error)
+        return True
 
     def _handle_failure(self, message: Message, error: Exception | None) -> None:
-        """ Ретраи исчерпаны: DLQ с коммитом либо KafkaProcessError без коммита """
+        """ Ретраи исчерпаны: сообщение в DLQ либо KafkaProcessError без коммита """
         if not self.dlq_enabled:
             raise KafkaProcessError(
                 f'Сообщение не обработано в топике "{message.topic()}" после '
@@ -270,7 +375,6 @@ class SyncConsumer:  # pylint: disable=too-many-instance-attributes
             ) from ex
 
         self._bump('dead_lettered')
-        self.commit(message)
 
     def _send_to_dlq(self, message: Message, error: Exception | None) -> None:
         """ В DLQ уходит исходный value/key и заголовки об источнике сообщения """
@@ -307,8 +411,9 @@ class SyncConsumer:  # pylint: disable=too-many-instance-attributes
     def _on_error(self, err) -> None:
         """ error_cb: фатальные ошибки подключения всплывают, прочие логируются
 
-        error_cb вызывается синхронно из poll(), поэтому KafkaConsumeError
-        завершает run() — приложение решает, перезапускаться ли.
+        error_cb вызывается синхронно из poll()/consume(), поэтому
+        KafkaConsumeError завершает run() — приложение решает, перезапускаться
+        ли.
         """
         self._set_last_error(str(err))
 
@@ -345,6 +450,7 @@ class AsyncConsumer:  # pylint: disable=too-many-instance-attributes
         self._dlq_producer: SyncProducer | None = None
         self._stop_event = asyncio.Event()
         self._closed = False
+        self._batch_abandoned = False
         self._stats = {
             'consumed': 0,
             'processed': 0,
@@ -405,32 +511,77 @@ class AsyncConsumer:  # pylint: disable=too-many-instance-attributes
     async def run(self, handler: Callable[[Message], Awaitable[None] | None]) -> None:
         """ Асинхронный цикл обработки до stop() или фатальной ошибки
 
-        Каждое сообщение: await handler(message), затем ручной коммит offset.
+        За итерацию читается пачка до consumer_batch_size сообщений. Каждое
+        сообщение: await handler(message) с ретраями/DLQ на сообщение, один
+        коммит позиции выполняется после обработки всей пачки; остановка или
+        ошибка в середине пачки оставляет ее неподтвержденной, а экземпляр —
+        непригодным к переиспользованию (см. commit()).
         KafkaConsumeError — ошибка чтения (кроме EOF) и фатальные ошибки
         подключения из error_cb; KafkaProcessError — обработка не удалась,
         DLQ не настроен. Счетчики health — как у SyncConsumer.
         """
         consumer = self._require_consumer()
+        if self._batch_abandoned:
+            raise KafkaShutdownError(RESTART_REQUIRED)
         while not self._stop_event.is_set():
-            messages = await consumer.consume(num_messages=1, timeout=self.config.poll_timeout)
+            messages = await consumer.consume(
+                num_messages=self.config.consumer_batch_size,
+                timeout=self.config.poll_timeout,
+            )
             if not messages:
                 continue
-            message = messages[0]
-            error = message.error()
-            if error is not None:
-                if error.code() == PARTITION_EOF_CODE:
+            await self._run_batch(messages, handler)
+
+    async def _run_batch(self, messages: list[Message],
+                         handler: Callable[[Message], Awaitable[None] | None]) -> None:
+        """ Поштучная обработка пачки и один коммит позиции после нее
+
+        Коммит выполняется, только если все сообщения пачки разрешены (успех
+        или DLQ); остановка или исключение в середине пачки оставляет ее
+        неподтвержденной и помечает экземпляр непригодным (позиция уже сдвинута
+        за необработанные сообщения).
+        """
+        completed = False
+        try:
+            resolved = 0
+            for message in messages:
+                if _classify_message_error(message, self.logger):
                     continue
-                if error.code() == UNKNOWN_TOPIC_OR_PART_CODE:
-                    self.logger.debug('Топик еще не существует: %s', error)
-                    continue
-                raise KafkaConsumeError(f'Ошибка чтения из Kafka: {error}')
-            self._bump('consumed')
-            await self._process(message, handler)
+                if self._stop_event.is_set():
+                    return
+                self._bump('consumed')
+                if not await self._process(message, handler):
+                    return
+                resolved += 1
+            if resolved:
+                await self.commit()
+            completed = True
+        finally:
+            if not completed:
+                self._batch_abandoned = True
 
     async def commit(self, message: Message | None = None) -> None:
-        """ Ручной коммит offset сообщения (или всей позиции назначения) """
+        """ Ручной коммит offset сообщения (или позиции всех партиций назначения)
+
+        Ошибки коммита (KafkaException или per-partition .err) —
+        KafkaConsumeError, счетчик committed не растет. На экземпляре,
+        вышедшем из середины пачки, коммит запрещен (KafkaShutdownError):
+        позиция уже сдвинута за необработанные сообщения.
+        """
         consumer = self._require_consumer()
-        await consumer.commit(message=message, asynchronous=False)
+        if self._batch_abandoned:
+            raise KafkaShutdownError(RESTART_REQUIRED)
+        try:
+            results = await consumer.commit(message=message, asynchronous=False)
+        except KafkaException as ex:
+            self._set_last_error(str(ex))
+            raise KafkaConsumeError(
+                f'Ошибка коммита: {ex}', code=extract_error_code(ex),
+            ) from ex
+        error_text = _commit_error_text(results)
+        if error_text is not None:
+            self._set_last_error(error_text)
+            raise KafkaConsumeError(error_text)
         self._bump('committed')
 
     def stop(self) -> None:
@@ -466,14 +617,19 @@ class AsyncConsumer:  # pylint: disable=too-many-instance-attributes
             **self._stats,
         }
 
-    async def _process(self, message: Message, handler: Callable) -> None:
-        """ Обработка сообщения с ретраями; после успеха или DLQ — коммит """
+    async def _process(self, message: Message, handler: Callable) -> bool:
+        """ Обработка сообщения с ретраями; True — сообщение разрешено
+
+        Offset не коммитится: позицию подтверждает _run_batch одним коммитом
+        после всей пачки. False — остановка во время паузы ретрая, сообщение
+        не обработано.
+        """
         last_error: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
             if attempt:
                 if await self._pause_before_retry():
                     self.logger.info('Остановка во время паузы ретрая: offset не закоммичен.')
-                    return
+                    return False
                 self._bump('retried')
             try:
                 result = handler(message)
@@ -486,13 +642,19 @@ class AsyncConsumer:  # pylint: disable=too-many-instance-attributes
                 continue
 
             self._bump('processed')
-            await self.commit(message)
-            return
+            return True
 
         await self._handle_failure(message, last_error)
+        return True
 
     async def _pause_before_retry(self) -> bool:
-        """ Пауза retry_delay между ретраями; True, если раньше пришла остановка """
+        """ Пауза retry_delay между ретраями; True, если раньше пришла остановка
+
+        wait_for(event, 0) при уже установленном stop поднимает TimeoutError
+        вместо возврата (Python 3.13), поэтому событие проверяется заранее.
+        """
+        if self._stop_event.is_set():
+            return True
         try:
             await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.retry_delay)
         except TimeoutError:
@@ -500,7 +662,7 @@ class AsyncConsumer:  # pylint: disable=too-many-instance-attributes
         return True
 
     async def _handle_failure(self, message: Message, error: Exception | None) -> None:
-        """ Ретраи исчерпаны: DLQ с коммитом либо KafkaProcessError без коммита """
+        """ Ретраи исчерпаны: сообщение в DLQ либо KafkaProcessError без коммита """
         if not self.dlq_enabled:
             raise KafkaProcessError(
                 f'Сообщение не обработано в топике "{message.topic()}" после '
@@ -517,7 +679,6 @@ class AsyncConsumer:  # pylint: disable=too-many-instance-attributes
             ) from ex
 
         self._bump('dead_lettered')
-        await self.commit(message)
 
     async def _send_to_dlq(self, message: Message, error: Exception | None) -> None:
         """ Блокирующий send_and_wait DLQ-продюсера уходит в рабочий поток """
